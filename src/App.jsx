@@ -271,6 +271,19 @@ function steadyState(elements, w) {
     }
     results[e.id] = { v, i, z: w > 0 && !isShort(e) ? impedance(e, w) : null };
   }
+  // 交流では、素子を置いた向きによって角度が 180° ずれて見えないよう、
+  // 各素子の電流の向きを「電源から流れ出る電流」とそろえて表示する（電圧も同じ向きで測る）
+  if (w > 0 && sources.length > 0) {
+    const iRef = results[sources[0].id].i;
+    for (const e of elements) {
+      const r = results[e.id];
+      if (isSource(e) || !r.i || cabs(iRef) < 1e-15) continue;
+      if (r.i.re * iRef.re + r.i.im * iRef.im < 0) {
+        r.v = C(-r.v.re, -r.v.im);
+        r.i = C(-r.i.re, -r.i.im);
+      }
+    }
+  }
   return { results, sources, shorted };
 }
 
@@ -591,39 +604,112 @@ function Graph({ data }) {
   );
 }
 
-// ===== 選んだ素子のフェーザ図（交流） =====
+// ===== フェーザ図と波形（交流・教科書風） =====
+const COL_V = "#4fc3f7"; // 電圧の色
+const COL_I = "#ffb02e"; // 電流の色
+const deg = (z) => (carg(z) * 180) / Math.PI;
+
+// 位相の差（-180°〜180°）
+function phaseDiff(a, b) {
+  let d = deg(a) - deg(b);
+  while (d > 180) d -= 360;
+  while (d <= -180) d += 360;
+  return d;
+}
+
+// フェーザ図：原点から V̇ と İ の矢印、実軸からの角度を弧で表示
 function PhasorDiagram({ v, i }) {
-  if (!v || !i) return null;
-  const S = 150, c = S / 2, L = 60;
-  const arrow = (z, color, label) => {
-    const mag = cabs(z);
-    if (mag < 1e-15) return null;
+  const W = 380, H = 270, cx = W / 2, cy = H / 2, L = 105;
+  const arrow = (z, color, label, arcR) => {
+    if (!z || cabs(z) < 1e-15) return null;
     const th = carg(z);
-    const x = c + L * Math.cos(th), y = c - L * Math.sin(th);
-    const hx = 8 * Math.cos(th), hy = -8 * Math.sin(th);
-    const px = 4 * Math.sin(th), py = 4 * Math.cos(th);
+    const x = cx + L * Math.cos(th), y = cy - L * Math.sin(th);
+    const hx = 10 * Math.cos(th), hy = -10 * Math.sin(th);
+    const px = 5 * Math.sin(th), py = 5 * Math.cos(th);
+    const d = deg(z);
+    const ax = cx + arcR * Math.cos(th), ay = cy - arcR * Math.sin(th);
+    const mid = th / 2;
     return (
-      <g stroke={color} fill={color}>
-        <line x1={c} y1={c} x2={x} y2={y} strokeWidth={2.5} />
-        <polygon points={`${x},${y} ${x - hx + px},${y - hy + py} ${x - hx - px},${y - hy - py}`} />
-        <text x={c + (L + 12) * Math.cos(th)} y={c - (L + 12) * Math.sin(th) + 4}
-          stroke="none" fontSize={13} textAnchor="middle">{label}</text>
+      <g>
+        {Math.abs(d) > 0.5 && (
+          <>
+            <path d={`M ${cx + arcR} ${cy} A ${arcR} ${arcR} 0 0 ${th > 0 ? 0 : 1} ${ax} ${ay}`}
+              fill="none" stroke={color} strokeWidth={1.2} strokeDasharray="3 3" />
+            <text x={cx + (arcR + 26) * Math.cos(mid)} y={cy - (arcR + 26) * Math.sin(mid) + 4}
+              fill={color} fontSize={12} textAnchor="middle">{d < 0 ? "−" : ""}{Math.abs(d).toFixed(1)}°</text>
+          </>
+        )}
+        <line x1={cx} y1={cy} x2={x} y2={y} stroke={color} strokeWidth={3} />
+        <polygon points={`${x},${y} ${x - hx + px},${y - hy + py} ${x - hx - px},${y - hy - py}`} fill={color} />
+        <text x={cx + (L + 16) * Math.cos(th)} y={cy - (L + 16) * Math.sin(th) + 5}
+          fill={color} fontSize={15} fontWeight="bold" fontStyle="italic" textAnchor="middle">{label}</text>
       </g>
     );
   };
   return (
-    <div className="phasor">
-      <svg width={S} height={S}>
-        <circle cx={c} cy={c} r={L} fill="none" stroke="#2f3542" />
-        <line x1={6} y1={c} x2={S - 6} y2={c} stroke="#444" />
-        <line x1={c} y1={6} x2={c} y2={S - 6} stroke="#444" />
-        <text x={S - 6} y={c - 4} fill="#7d8594" fontSize={10} textAnchor="end">実軸</text>
-        <text x={c + 4} y={14} fill="#7d8594" fontSize={10}>虚軸 j</text>
-        {arrow(v, "#4fc3f7", "V")}
-        {arrow(i, "#ffb02e", "I")}
-      </svg>
-      <div className="muted">フェーザ図（矢印の向き＝位相、長さは V と I それぞれで正規化）</div>
-    </div>
+    <svg width={W} height={H} className="chart">
+      <defs>
+        <marker id="ax" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+          <path d="M0,0 L10,5 L0,10 z" fill="#9aa4b2" />
+        </marker>
+      </defs>
+      <line x1={14} y1={cy} x2={W - 14} y2={cy} stroke="#9aa4b2" markerEnd="url(#ax)" />
+      <line x1={cx} y1={H - 10} x2={cx} y2={12} stroke="#9aa4b2" markerEnd="url(#ax)" />
+      <text x={W - 16} y={cy + 18} fill="#9aa4b2" fontSize={12} textAnchor="end">実軸</text>
+      <text x={cx + 8} y={20} fill="#9aa4b2" fontSize={12}>虚軸</text>
+      <text x={cx - 8} y={cy + 16} fill="#9aa4b2" fontSize={12} textAnchor="end">O</text>
+      {arrow(v, COL_V, "V", 34)}
+      {arrow(i, COL_I, "I", 52)}
+    </svg>
+  );
+}
+
+// 波形：v = Vm sin(ωt + θv)、i = Im sin(ωt + θi) を ωt = 0〜5π/2 で描く
+function WaveChart({ v, i }) {
+  const W = 380, H = 220, left = 44, right = 14, top = 14, bottom = 30;
+  const pw = W - left - right, ph = H - top - bottom, y0 = top + ph / 2;
+  const XMAX = 2.5 * Math.PI;
+  const X = (wt) => left + (wt / XMAX) * pw;
+  const curve = (z, amp) => {
+    if (!z || cabs(z) < 1e-15) return null;
+    const th = carg(z);
+    const pts = [];
+    for (let k = 0; k <= 240; k++) {
+      const wt = (k / 240) * XMAX;
+      pts.push(`${X(wt)},${y0 - amp * Math.sin(wt + th)}`);
+    }
+    return pts.join(" ");
+  };
+  const aV = (ph / 2) * 0.9, aI = (ph / 2) * 0.65; // 電圧と電流の高さ（見やすいように別々の縮尺）
+  const ticks = [
+    [0.5, "π/2"], [1, "π"], [1.5, "3π/2"], [2, "2π"], [2.5, "5π/2"],
+  ];
+  const hline = (y, label, color) => (
+    <g key={label}>
+      <line x1={left} y1={y} x2={W - right} y2={y} stroke={color} strokeDasharray="3 4" opacity={0.5} />
+      <text x={left - 6} y={y + 4} fill={color} fontSize={11} textAnchor="end">{label}</text>
+    </g>
+  );
+  const pv = curve(v, aV), pi = curve(i, aI);
+  return (
+    <svg width={W} height={H} className="chart">
+      {ticks.map(([m, t]) => (
+        <g key={t}>
+          <line x1={X(m * Math.PI)} y1={top} x2={X(m * Math.PI)} y2={top + ph} stroke="#3a4050" strokeDasharray="3 4" />
+          <text x={X(m * Math.PI)} y={y0 + 16} fill="#9aa4b2" fontSize={11} textAnchor="middle">{t}</text>
+        </g>
+      ))}
+      {pv && hline(y0 - aV, "Vm", COL_V)}
+      {pv && hline(y0 + aV, "−Vm", COL_V)}
+      {pi && hline(y0 - aI, "Im", COL_I)}
+      {pi && hline(y0 + aI, "−Im", COL_I)}
+      <line x1={left} y1={y0} x2={W - right} y2={y0} stroke="#9aa4b2" />
+      <line x1={left} y1={top} x2={left} y2={top + ph} stroke="#9aa4b2" />
+      <text x={left - 6} y={y0 + 4} fill="#9aa4b2" fontSize={11} textAnchor="end">O</text>
+      <text x={W - right} y={H - 6} fill="#9aa4b2" fontSize={11} textAnchor="end">ωt [rad]</text>
+      {pv && <polyline points={pv} fill="none" stroke={COL_V} strokeWidth={2.2} />}
+      {pi && <polyline points={pi} fill="none" stroke={COL_I} strokeWidth={2.2} />}
+    </svg>
   );
 }
 
@@ -1018,6 +1104,39 @@ export default function App() {
             )}
           </section>
 
+          {/* フェーザ図と波形（交流のみ） */}
+          {mode === "ac" && (() => {
+            const target = (selected && selected.type !== "wire" ? selected : null) || elements.find(isSource);
+            const r = target && steady.results[target.id];
+            if (!r) return (
+              <section>
+                <div className="h">フェーザ図と波形</div>
+                <div className="muted">交流電源を置くと表示されます</div>
+              </section>
+            );
+            const d = r.i && cabs(r.i) > 1e-15 && cabs(r.v) > 1e-15 ? phaseDiff(r.i, r.v) : null;
+            return (
+              <section>
+                <div className="h">フェーザ図と波形：{target.name}（{isSource(target) ? "交流電源" : TYPES[target.type].label}）</div>
+                <div className="formula" style={{ color: COL_V }}>V̇ = <Cx z={r.v} unit="V" form="polar" />　v = {wave(r.v, "V")}</div>
+                <div className="formula" style={{ color: COL_I }}>İ = <Cx z={r.i} unit="A" form="polar" />　i = {wave(r.i, "A")}</div>
+                {d !== null && (
+                  <div className="phase-note">
+                    {Math.abs(d) < 0.5
+                      ? "電流 i と電圧 v は同相（位相差 0°）"
+                      : `電流 i の位相は、電圧 v の位相より ${Math.abs(d).toFixed(1)}° だけ${d > 0 ? "進んでいる" : "遅れている"}`}
+                  </div>
+                )}
+                <PhasorDiagram v={r.v} i={r.i} />
+                <WaveChart v={r.v} i={r.i} />
+                <div className="muted">
+                  {selected ? "" : "素子を「選択」でクリックすると、その素子の図に切り替わります。"}
+                  矢印と波の大きさは、電圧と電流でそれぞれ見やすい大きさにそろえています（長さの比較は同じ種類どうしで）。
+                </div>
+              </section>
+            );
+          })()}
+
           {/* 選択中の素子 */}
           <section>
             <div className="h">選択中の素子</div>
@@ -1056,7 +1175,6 @@ export default function App() {
                         )}
                       </tbody>
                     </table>
-                    <PhasorDiagram v={steady.results[selected.id].v} i={steady.results[selected.id].i} />
                   </>
                 )}
                 <Graph data={history} />
@@ -1160,8 +1278,8 @@ section.total { border-color: var(--mode); }
 label { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
 input { width: 90px; background: #252a35; color: #e6e9ef; border: 1px solid #39404f; border-radius: 6px; padding: 4px 6px; font: inherit; }
 .graph { background: #14161c; border-radius: 6px; display: block; margin-top: 8px; }
-.phasor { margin-top: 8px; }
-.phasor svg { background: #14161c; border-radius: 6px; display: block; }
+.chart { background: #14161c; border-radius: 6px; display: block; margin-top: 8px; }
+.phase-note { margin-top: 6px; font-weight: 600; }
 .legend { display: flex; gap: 12px; font-size: 12px; margin-top: 4px; }
 .muted { color: #7d8594; font-size: 12px; margin-top: 4px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 13px; }
