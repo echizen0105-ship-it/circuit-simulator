@@ -17,8 +17,8 @@ const TYPES = {
 };
 
 const MODES = {
-  dc: { label: "直流（DC）", sourceLabel: "直流電源", color: "#4fc3f7" },
-  ac: { label: "交流（AC）", sourceLabel: "交流電源", color: "#c792ea" },
+  dc: { label: "直流（DC）", sourceLabel: "直流電圧源", curLabel: "直流電流源", color: "#4fc3f7" },
+  ac: { label: "交流（AC）", sourceLabel: "交流電圧源", curLabel: "交流電流源", color: "#c792ea" },
 };
 
 const SPEEDS = [
@@ -35,6 +35,8 @@ const FORMS = [
 
 const key = (p) => `${p[0]},${p[1]}`;
 const isSource = (e) => e.type === "source";
+const isCurSrc = (e) => isSource(e) && e.kind === "I"; // 電流源（実効値を電流で決める電源）
+const isVolSrc = (e) => isSource(e) && e.kind !== "I"; // 電圧源
 // 2点目を縦か横にそろえる（斜めに置かないようにする）
 const snap = (a, b) =>
   Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? [b[0], a[1]] : [a[0], b[1]];
@@ -58,6 +60,24 @@ function cutWires(elements, a, b, newId) {
     if (hi < q) out.push({ ...w, id: newId(), a: pt(hi), b: pt(q) }); // 奥に残る部分
   }
   return out;
+}
+
+// 盤面にある回路がいくつに分かれているかを数える（つながっている素子どうしを1つと数える）
+function countCircuits(elements) {
+  const parent = {};
+  const find = (k) => { while (parent[k] !== k) { parent[k] = parent[parent[k]]; k = parent[k]; } return k; };
+  const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+  for (const e of elements) {
+    const pts = [key(e.a), key(e.b)];
+    if (isShort(e)) { // 導線は途中の点でもつながる
+      const dx = e.b[0] - e.a[0], dy = e.b[1] - e.a[1];
+      const g = gcd(Math.abs(dx), Math.abs(dy)) || 1;
+      for (let s = 1; s < g; s++) pts.push(key([e.a[0] + (dx / g) * s, e.a[1] + (dy / g) * s]));
+    }
+    for (const p of pts) if (!(p in parent)) parent[p] = p;
+    for (const p of pts) { const ra = find(pts[0]), rb = find(p); if (ra !== rb) parent[rb] = ra; }
+  }
+  return new Set(Object.keys(parent).map(find)).size;
 }
 
 // ===== 数値の表示 =====
@@ -88,7 +108,8 @@ function Cx({ z, unit, form }) {
   const m = (mag / s).toPrecision(3);
   const th = carg(z);
   if (form === "polar") {
-    return `${m} ∠ ${(th * 180 / Math.PI).toFixed(1)}° ${u}`;
+    const dg = (th * 180) / Math.PI;
+    return `${m} ∠ ${Math.abs(dg) < 0.05 ? "0.0" : dg.toFixed(1)}° ${u}`;
   }
   if (form === "rect") {
     const clean = (x) => (Math.abs(x) < mag * 1e-4 ? 0 : x / s);
@@ -230,11 +251,13 @@ function admittance(e, w) {
 // 定常状態の計算：直流（w=0）または交流フェーザ（電源は 実効値∠0°）
 function steadyState(elements, w) {
   const { n, nodeOf } = buildNodes(elements);
-  const sources = elements.filter((e) => isSource(e) && nodeOf(e.a) !== nodeOf(e.b));
-  const shorted = elements.filter((e) => isSource(e) && nodeOf(e.a) === nodeOf(e.b));
-  const m = n + sources.length;
+  const vsrc = elements.filter((e) => isVolSrc(e) && nodeOf(e.a) !== nodeOf(e.b)); // 計算に使う電圧源
+  const isrc = elements.filter(isCurSrc); // 電流源
+  const sources = [...vsrc, ...isrc]; // 回路全体の値（合成インピーダンスなど）に使う電源
+  const shorted = elements.filter((e) => isVolSrc(e) && nodeOf(e.a) === nodeOf(e.b));
+  const m = n + vsrc.length;
   const results = {};
-  if (m === 0 || sources.length === 0) return { results, sources, shorted };
+  if (sources.length === 0) return { results, sources, shorted };
 
   const A = Array.from({ length: m }, () => new Array(m).fill(C(0)));
   const z = new Array(m).fill(C(0));
@@ -248,14 +271,22 @@ function steadyState(elements, w) {
     const y = admittance(e, w);
     if (y) addY(nodeOf(e.a), nodeOf(e.b), y);
   }
-  sources.forEach((e, k) => {
+  // 電源の値：交流は 実効値∠初期位相、直流はそのままの値
+  const srcVal = (e) => {
+    const ph = w > 0 ? ((e.phase || 0) * Math.PI) / 180 : 0;
+    return C(e.value * Math.cos(ph), e.value * Math.sin(ph));
+  };
+  vsrc.forEach((e, k) => {
     const i = nodeOf(e.a), j = nodeOf(e.b), r = n + k;
     if (i >= 0) { A[i][r] = C(1); A[r][i] = C(1); }
     if (j >= 0) { A[j][r] = C(-1); A[r][j] = C(-1); }
-    // 交流：実効値∠初期位相 ／ 直流：そのままの電圧
-    const ph = w > 0 ? ((e.phase || 0) * Math.PI) / 180 : 0;
-    z[r] = C(e.value * Math.cos(ph), e.value * Math.sin(ph));
+    z[r] = srcVal(e);
   });
+  for (const e of isrc) { // 電流源：1点目（a）から回路へ電流が流れ出る
+    const i = nodeOf(e.a), j = nodeOf(e.b), cur = srcVal(e);
+    if (i >= 0) z[i] = cadd(z[i], cur);
+    if (j >= 0) z[j] = csub(z[j], cur);
+  }
   const x = solveComplex(A, z);
   if (!x) return { results, sources, shorted, error: true };
 
@@ -265,19 +296,23 @@ function steadyState(elements, w) {
     let i = null;
     const y = admittance(e, w);
     if (y) i = cmul(y, v);
-    if (isSource(e)) {
-      const k = sources.indexOf(e);
+    if (isVolSrc(e)) {
+      const k = vsrc.indexOf(e);
       i = k >= 0 ? C(-x[n + k].re, -x[n + k].im) : null; // ＋端子から出ていく電流
     }
+    if (isCurSrc(e)) i = srcVal(e);
     results[e.id] = { v, i, z: w > 0 && !isShort(e) ? impedance(e, w) : null };
   }
+  // 電流源の電流の通り道がない（回路が切れている）と、電圧がとても大きくなる
+  const open = isrc.some((e) => cabs(results[e.id].v) > 1e8 * Math.max(1, e.value));
+  if (open) return { results: {}, sources, shorted, error: true, openI: true };
   // 交流では、素子を置いた向きによって角度が 180° ずれて見えないよう、
   // 各素子の電流の向きを「電源から流れ出る電流」とそろえて表示する（電圧も同じ向きで測る）
   if (w > 0 && sources.length > 0) {
-    const iRef = results[sources[0].id].i;
+    const iRef = results[sources[0].id] ? results[sources[0].id].i : null;
     for (const e of elements) {
       const r = results[e.id];
-      if (isSource(e) || !r.i || cabs(iRef) < 1e-15) continue;
+      if (isSource(e) || !r.i || !iRef || cabs(iRef) < 1e-15) continue;
       if (r.i.re * iRef.re + r.i.im * iRef.im < 0) {
         r.v = C(-r.v.re, -r.v.im);
         r.i = C(-r.i.re, -r.i.im);
@@ -291,10 +326,10 @@ function steadyState(elements, w) {
 // sim = { t, vPrev: {id: コンデンサの前の電圧}, iPrev: {id: コイルの前の電流} }
 function step(elements, nodes, sim, mode, freq) {
   const { n, nodeOf } = nodes;
-  const sources = elements.filter((e) => isSource(e) && nodeOf(e.a) !== nodeOf(e.b));
+  const sources = elements.filter((e) => isVolSrc(e) && nodeOf(e.a) !== nodeOf(e.b));
   const m = n + sources.length;
   const results = {};
-  const shorted = elements.some((e) => isSource(e) && nodeOf(e.a) === nodeOf(e.b));
+  const shorted = elements.some((e) => isVolSrc(e) && nodeOf(e.a) === nodeOf(e.b));
   const shortMsg = shorted ? "電源がショートしています（導線や0Ωの抵抗だけで＋と−がつながっています）" : null;
   if (m === 0) return { results, error: shortMsg };
 
@@ -328,14 +363,21 @@ function step(elements, nodes, sim, mode, freq) {
       addI(i, j, sim.iPrev[e.id] || 0);
     }
   }
+  // 電源の今の値（交流は 実効値 × √2 が最大値）
+  const srcNow = (e) => {
+    const ph = ((e.phase || 0) * Math.PI) / 180;
+    return mode === "dc" ? e.value : Math.SQRT2 * e.value * Math.sin(2 * Math.PI * freq * t + ph);
+  };
   sources.forEach((e, k) => {
     const i = nodeOf(e.a), j = nodeOf(e.b), r = n + k;
     if (i >= 0) { A[i][r] += 1; A[r][i] += 1; }
     if (j >= 0) { A[j][r] -= 1; A[r][j] -= 1; }
-    // 交流は 実効値 × √2 が最大値
-    const ph = ((e.phase || 0) * Math.PI) / 180;
-    z[r] = mode === "dc" ? e.value : Math.SQRT2 * e.value * Math.sin(2 * Math.PI * freq * t + ph);
+    z[r] = srcNow(e);
   });
+  for (const e of elements) { // 電流源：1点目（a）から回路へ電流が流れ出る
+    if (!isCurSrc(e)) continue;
+    addI(nodeOf(e.b), nodeOf(e.a), srcNow(e));
+  }
 
   const x = solve(A, z);
   if (!x) return { results, error: "計算できません（電源どうしが直接つながっていませんか？）" };
@@ -349,10 +391,11 @@ function step(elements, nodes, sim, mode, freq) {
     if (e.type === "resistor") i = v / Math.max(val, 1e-6);
     if (e.type === "capacitor") i = (Math.max(val, 1e-15) / DT) * (v - (sim.vPrev[e.id] || 0));
     if (e.type === "inductor") i = (DT / Math.max(val, 1e-12)) * v + (sim.iPrev[e.id] || 0);
-    if (isSource(e)) {
+    if (isVolSrc(e)) {
       const k = sources.indexOf(e);
       i = k >= 0 ? -x[n + k] : null;
     }
+    if (isCurSrc(e)) i = srcNow(e);
     results[e.id] = { v, i };
     if (e.type === "capacitor") sim.vPrev[e.id] = v;
     if (e.type === "inductor") sim.iPrev[e.id] = i;
@@ -507,6 +550,16 @@ function Symbol({ type, mode }) {
       );
     case "inductor":
       return <path {...s} d="M -18 0 a 4.5 4.5 0 0 1 9 0 a 4.5 4.5 0 0 1 9 0 a 4.5 4.5 0 0 1 9 0 a 4.5 4.5 0 0 1 9 0" />;
+    case "isource": // 電流源：丸の中の矢印が電流の向き（1点目の側へ流れ出る）
+      return (
+        <g {...s}>
+          <circle r={14} />
+          <line x1={8} y1={0} x2={-6} y2={0} />
+          <path d="M -8 0 L -2 -5 M -8 0 L -2 5" />
+          <line x1={-18} y1={0} x2={-14} y2={0} />
+          <line x1={14} y1={0} x2={18} y2={0} />
+        </g>
+      );
     case "source":
       return mode === "dc" ? (
         <g {...s}>
@@ -538,7 +591,7 @@ function ElementView({ e, mode, selected, hot, onClick }) {
   const nx = -(by - ay) / len, ny = (bx - ax) / len;
   const color = selected ? "#ffb02e" : hot ? "#ff6b6b"
     : e.type === "wire" ? "#9aa4b2" : isSource(e) ? MODES[mode].color : "#e6e9ef";
-  const unit = isSource(e) && mode === "ac" ? "V" : TYPES[e.type].unit;
+  const unit = isCurSrc(e) ? "A" : isSource(e) && mode === "ac" ? "V" : TYPES[e.type].unit;
 
   return (
     <g onClick={onClick} style={{ cursor: onClick ? "pointer" : "default", color }}>
@@ -550,14 +603,14 @@ function ElementView({ e, mode, selected, hot, onClick }) {
             <line x1={0} y1={0} x2={len / 2 - 18} y2={0} stroke="currentColor" strokeWidth={2.5} />
             <line x1={len / 2 + 18} y1={0} x2={len} y2={0} stroke="currentColor" strokeWidth={2.5} />
             <g transform={`translate(${len / 2},0)`}>
-              <Symbol type={e.type} mode={mode} />
+              <Symbol type={isCurSrc(e) ? "isource" : e.type} mode={mode} />
             </g>
           </>
         )}
         {/* クリックしやすくするための透明な太線 */}
         <line x1={0} y1={0} x2={len} y2={0} stroke="transparent" strokeWidth={18} />
       </g>
-      {isSource(e) && (
+      {isVolSrc(e) && (
         <text x={ax + (bx - ax) * 0.18 + nx * 14} y={ay + (by - ay) * 0.18 + ny * 14 + 5}
           fill="#ff9b9b" fontSize={16} textAnchor="middle" fontWeight="bold">+</text>
       )}
@@ -713,6 +766,215 @@ function WaveChart({ v, i }) {
   );
 }
 
+// ===== 使い方の説明（イラスト付き） =====
+// 説明用の小さな盤面（マス目の点と素子を描く）
+function Mini({ cols, rows, children, extra }) {
+  const W = (cols - 1) * GRID + 40, H = (rows - 1) * GRID + 40;
+  return (
+    <svg width={W} height={H} className="chart mini">
+      <g transform="translate(20,20)">
+        {Array.from({ length: cols * rows }, (_, k) => (
+          <circle key={k} cx={(k % cols) * GRID} cy={Math.floor(k / cols) * GRID} r={1.8} fill="#3a4050" />
+        ))}
+        {children}
+      </g>
+      {extra}
+    </svg>
+  );
+}
+const part = (type, a, b, name, value, mode = "dc") => (
+  <ElementView e={{ id: name, type, a, b, name, value }} mode={mode} selected={false} hot={false} onClick={null} />
+);
+// 黄色い点（電流の流れ）を線に沿って並べる
+const dotsOn = (pts) =>
+  pts.map(([x1, y1, x2, y2], k) => {
+    const len = Math.hypot(x2 - x1, y2 - y1) * GRID, n = Math.floor(len / DOT_GAP);
+    return Array.from({ length: n }, (_, j) => (
+      <circle key={`${k}-${j}`} cx={(x1 + ((x2 - x1) * (j + 0.5)) / n) * GRID}
+        cy={(y1 + ((y2 - y1) * (j + 0.5)) / n) * GRID} r={3} fill="#ffd54f" />
+    ));
+  });
+const Key = ({ k, label, wide }) => (
+  <div className="keyitem">
+    <span className={wide ? "keycap wide" : "keycap"}>{k}</span>
+    <span>{label}</span>
+  </div>
+);
+
+function HelpModal({ onClose }) {
+  const v = C(Math.cos(-Math.PI / 6), Math.sin(-Math.PI / 6)); // 例：V̇ = 1∠−30°
+  const i = C(Math.cos(Math.PI / 3), Math.sin(Math.PI / 3)); // 例：İ = 1∠60°
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal" onClick={(ev) => ev.stopPropagation()}>
+        <div className="modal-head">
+          <div className="title">使い方</div>
+          <button onClick={onClose}>✕ 閉じる（Esc）</button>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic">
+            <Mini cols={6} rows={3}>
+              {part("resistor", [1, 1], [4, 1], "R1", 100)}
+              <circle cx={1 * GRID} cy={1 * GRID} r={7} fill="#ffb02e" />
+              <circle cx={4 * GRID} cy={1 * GRID} r={9} fill="none" stroke="#ffb02e" strokeWidth={2} />
+              <text x={1 * GRID} y={0.35 * GRID} fill="#ffb02e" fontSize={12} textAnchor="middle">① 始点</text>
+              <text x={4 * GRID} y={0.35 * GRID} fill="#ffb02e" fontSize={12} textAnchor="middle">② 終点</text>
+            </Mini>
+          </div>
+          <div className="help-text">
+            <h3>1. 素子を置く</h3>
+            <p>上のボタン（またはキー）で置きたい物を選び、マス目の点を <b>2回</b> クリックします。1回目が始点、2回目が終点です。</p>
+            <p>クリックの代わりに <b>Enter</b> でも置けます。<b>矢印キー</b> でオレンジの丸を動かせば、マウスなしでも組めます。</p>
+            <p>線は縦か横にまっすぐ置かれます。電圧源は <b>1点目が＋側</b>、電流源は <b>1点目の側へ電流が流れ出ます</b>。</p>
+            <p>回路は <b>1つだけ</b> 作れます。2つ目からは、今ある回路のどこかにつながるように置いてください。</p>
+          </div>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic keys">
+            <Key k="W" label="導線" />
+            <Key k="R" label="抵抗" />
+            <Key k="C" label="コンデンサ" />
+            <Key k="L" label="コイル" />
+            <Key k="E" label="電圧源" />
+            <Key k="I" label="電流源" />
+            <Key k="S" label="選択" />
+            <Key k="D" label="削除" />
+            <Key k="H" label="この説明" />
+            <Key k="↑↓←→" label="点を動かす" wide />
+            <Key k="Enter" label="置く" wide />
+            <Key k="Esc" label="やめる" wide />
+          </div>
+          <div className="help-text">
+            <h3>2. キーボードで操作する</h3>
+            <p>左のキーを押すと、道具がすぐ切り替わります。ボタンの右にも小さく書いてあります。</p>
+            <p>同じ素子を続けて何個でも置けます。導線に戻すときは <b>W</b> です。</p>
+            <p>数値の入力欄に文字を打っている間はキーが効きません。盤面をクリックしてから使ってください。</p>
+          </div>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic">
+            <Mini cols={6} rows={2}>
+              <line x1={0} y1={0.5 * GRID} x2={5 * GRID} y2={0.5 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              <text x={2.5 * GRID} y={0.5 * GRID - 10} fill="#9aa4b2" fontSize={11} textAnchor="middle">先に導線を引いておく</text>
+            </Mini>
+            <div className="arrow-down">↓ 上に抵抗を置く</div>
+            <Mini cols={6} rows={2}>
+              <line x1={0} y1={0} x2={1 * GRID} y2={0} stroke="#9aa4b2" strokeWidth={2.5} />
+              {part("resistor", [1, 0], [4, 0], "R1", 100)}
+              <line x1={4 * GRID} y1={0} x2={5 * GRID} y2={0} stroke="#9aa4b2" strokeWidth={2.5} />
+            </Mini>
+          </div>
+          <div className="help-text">
+            <h3>3. 導線の上に素子を置く</h3>
+            <p>すでに引いてある導線の上に素子を置くと、重なった部分の導線が自動で取り除かれ、素子がそのまま組み込まれます。</p>
+            <p>導線の途中に別の導線をつないでも、きちんとつながったものとして計算されます。</p>
+          </div>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic modes-pic">
+            <div className="mode-card" style={{ borderColor: MODES.dc.color }}>
+              <div className="mode-name" style={{ background: MODES.dc.color }}>直流（DC）</div>
+              <Mini cols={4} rows={2}>{part("source", [0, 0], [3, 0], "E1", 5, "dc")}</Mini>
+            </div>
+            <div className="mode-card" style={{ borderColor: MODES.ac.color }}>
+              <div className="mode-name" style={{ background: MODES.ac.color }}>交流（AC）</div>
+              <Mini cols={4} rows={2}>{part("source", [0, 0], [3, 0], "E1", 100, "ac")}</Mini>
+            </div>
+          </div>
+          <div className="help-text">
+            <h3>4. 直流と交流を切り替える</h3>
+            <p>上の「直流（DC）」「交流（AC）」で切り替えます。盤面の枠の色と電源の記号が変わるので、今どちらか一目でわかります。</p>
+            <p><b>直流</b>：合成抵抗と、各素子の電圧・電流がわかります。</p>
+            <p><b>交流</b>：周波数 f・角周波数 ω・初期位相を設定でき、合成インピーダンス・合成アドミタンス、フェーザ図と波形がわかります。電源の値は <b>実効値</b> です。</p>
+            <p>電源は <b>電圧源（E）</b> と <b>電流源（I）</b> から選べます。「電流が 2A 流れている」のように電流が決まっている問題では電流源を使います（電流を基準にするなら初期位相 0°）。</p>
+          </div>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic">
+            <Mini cols={6} rows={4}>
+              <line x1={0} y1={0} x2={5 * GRID} y2={0} stroke="#9aa4b2" strokeWidth={2.5} />
+              <line x1={5 * GRID} y1={0} x2={5 * GRID} y2={3 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              <line x1={0} y1={0} x2={0} y2={1 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              <line x1={0} y1={2 * GRID} x2={0} y2={3 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              <line x1={0} y1={3 * GRID} x2={1 * GRID} y2={3 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              <line x1={4 * GRID} y1={3 * GRID} x2={5 * GRID} y2={3 * GRID} stroke="#9aa4b2" strokeWidth={2.5} />
+              {part("source", [0, 1], [0, 2], "E1", 5)}
+              {part("resistor", [1, 3], [4, 3], "R1", 100)}
+              {dotsOn([[0, 1, 0, 0], [0, 0, 5, 0], [5, 0, 5, 3], [5, 3, 4, 3], [1, 3, 0, 3], [0, 3, 0, 2]])}
+              <g transform={`translate(${2.5 * GRID},${2.5 * GRID}) rotate(180)`} stroke="#ffd54f" fill="#ffd54f">
+                <line x1={-9} y1={0} x2={4} y2={0} strokeWidth={2} />
+                <polygon points="9,0 3,-4 3,4" stroke="none" />
+              </g>
+            </Mini>
+          </div>
+          <div className="help-text">
+            <h3>5. 再生して電流の流れを見る</h3>
+            <p>「▶ 再生」を押すと時間が進み、<b>黄色い点</b> が電流の向きに流れます。電流が大きいほど速く明るく動きます。</p>
+            <p>素子の横の <b>黄色い矢印</b> は、その素子に実際に流れている電流の向きです。</p>
+            <p>速さは「ゆっくり／普通／速い」で変えられます。交流は最初から「ゆっくり」になります。</p>
+          </div>
+        </div>
+
+        <div className="help-item">
+          <div className="help-pic">
+            <Mini cols={6} rows={2}>
+              {part("resistor", [1, 0], [4, 0], "R1", 100)}
+              <text x={4 * GRID + 8} y={-6} fill="#ff9b9b" fontSize={16} fontWeight="bold">+</text>
+              <text x={1 * GRID - 18} y={-6} fill="#9aa4b2" fontSize={16} fontWeight="bold">−</text>
+              <g transform={`translate(${2.5 * GRID},${-16}) rotate(180)`} stroke="#ffd54f" fill="#ffd54f">
+                <line x1={-9} y1={0} x2={4} y2={0} strokeWidth={2} />
+                <polygon points="9,0 3,-4 3,4" stroke="none" />
+              </g>
+            </Mini>
+            <table className="mini-table">
+              <tbody>
+                <tr><td>R1</td><td>2.50 V（右が＋）</td><td>25.0 mA ←</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div className="help-text">
+            <h3>6. 値の見方（直流）</h3>
+            <p>「各素子の値」の表では、数字はいつもプラスで表示し、向きを言葉と矢印で表します。</p>
+            <p><b>（右が＋）</b>：素子の右側のほうが電位が高い、という意味です。</p>
+            <p><b>←</b>：電流が実際に左向きに流れている、という意味です。</p>
+            <p>「回路全体」には、電源から見た <b>合成抵抗</b> が出ます（電源が1つのとき）。</p>
+          </div>
+        </div>
+
+        <div className="help-item wide">
+          <div className="help-text">
+            <h3>7. フェーザ図と波形（交流）</h3>
+            <p>交流モードでは、電源（または「選択」でクリックした素子）の電圧 V̇ と電流 İ を、教科書と同じ形のフェーザ図と波形で表示します。下の例は、コンデンサの電流が電圧より 90° 進んでいる様子です。</p>
+            <p>表示形式（極座標・フェーザ・指数関数）は「回路全体」の欄で選べます。</p>
+          </div>
+          <div className="help-pics-row">
+            <PhasorDiagram v={v} i={i} />
+            <WaveChart v={v} i={i} />
+          </div>
+        </div>
+
+        <div className="help-item wide">
+          <div className="help-text">
+            <h3>8. 困ったときは</h3>
+            <ul>
+              <li><b>⚠ 電源がショートしています</b>：電源の＋と−が、導線や 0Ω の抵抗だけでつながっています。抵抗などを間に入れてください。</li>
+              <li><b>合成抵抗が ∞（開放）</b>：どこかが切れていて、電流が流れ続けません。直流ではコンデンサも電流を通さないので ∞ になります。</li>
+              <li><b>電源が2つ以上</b>あるときは、合成抵抗は表示されません（各素子の電圧・電流は表示されます）。</li>
+              <li>回路を変えたあと値が「-」になったら、「▶ 再生」を押すと新しい値が出ます。</li>
+              <li>ページを読み込み直すと、組んだ回路は消えます。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ===== アプリ本体 =====
 export default function App() {
   const [mode, setMode] = useState("dc");
@@ -732,6 +994,15 @@ export default function App() {
   const [history, setHistory] = useState([]);
   const [flows, setFlows] = useState({ list: [], els: null }); // 電流の流れ（動く点）と、計算に使った回路
   const [peak, setPeak] = useState(0);
+  const [notice, setNotice] = useState(null); // 置けなかったときのお知らせ
+  // 使い方の説明：初めて開いたときだけ自動で表示する
+  const [showHelp, setShowHelp] = useState(() => {
+    try { return !localStorage.getItem("circuit-help-seen"); } catch { return true; }
+  });
+  const closeHelp = () => {
+    setShowHelp(false);
+    try { localStorage.setItem("circuit-help-seen", "1"); } catch { /* 保存できなくても動作には影響なし */ }
+  };
 
   const sim = useRef({ t: 0, vPrev: {}, iPrev: {} });
   const phase = useRef({}); // 動く点の位置
@@ -815,20 +1086,33 @@ export default function App() {
     if (!pending) return setPending(p);
     p = snap(pending, p);
     if (pending[0] === p[0] && pending[1] === p[1]) return setPending(null);
-    const t = TYPES[tool];
-    counters.current[t.short] = (counters.current[t.short] || 0) + 1;
+    const cur = tool === "isource"; // 電流源
+    const type = cur ? "source" : tool;
+    const t = TYPES[type];
+    const short = cur ? "J" : t.short;
     const e = {
-      id: nextId.current++,
-      type: tool,
+      id: 0, // 置けると決まってから番号を付ける
+      type,
+      kind: cur ? "I" : "V",
       a: pending,
       b: p,
-      value: t.def,
+      value: cur ? 1 : t.def,
       phase: 0,
-      name: tool === "wire" ? "導線" : `${t.short}${counters.current[t.short]}`,
+      name: "",
     };
     // 素子を導線の上に置いたら、重なった導線を取り除いて組み込む
     const base = tool === "wire" ? elements : cutWires(elements, pending, p, () => nextId.current++);
+    // 回路は1つだけ：今ある回路とつながらない置き方はしない
+    if (elements.length > 0 && countCircuits([...base, e]) > countCircuits(elements)) {
+      setNotice("回路は1つだけ作れます。今ある回路のどこかにつながるように置いてください");
+      setPending(null);
+      return;
+    }
+    counters.current[short] = (counters.current[short] || 0) + 1;
+    e.id = nextId.current++;
+    e.name = tool === "wire" ? "導線" : `${short}${counters.current[short]}`;
     setElements([...base, e]);
+    setNotice(null);
     setPending(null); // 1本置いたら終わり（次は改めて1点目から）
   };
 
@@ -859,6 +1143,11 @@ export default function App() {
       const tag = ev.target.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return; // 数値の入力中は無視
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (showHelp) { // 説明を開いている間は、Esc と H で閉じるだけ
+        if (ev.code === "Escape" || ev.code === "KeyH") closeHelp();
+        return;
+      }
+      if (ev.code === "KeyH") { setShowHelp(true); return; }
       if (ev.code === "Escape") { setPending(null); setTool("wire"); return; }
 
       const dirs = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
@@ -880,7 +1169,7 @@ export default function App() {
 
       const keys = {
         KeyW: "wire", KeyR: "resistor", KeyC: "capacitor", KeyL: "inductor",
-        KeyE: "source", KeyS: "select", KeyD: "delete",
+        KeyE: "source", KeyI: "isource", KeyS: "select", KeyD: "delete",
       };
       const t = keys[ev.code];
       if (t) { ev.preventDefault(); setTool(t); setPending(null); }
@@ -899,6 +1188,7 @@ export default function App() {
     { id: "capacitor", label: "コンデンサ", key: "C" },
     { id: "inductor", label: "コイル", key: "L" },
     { id: "source", label: MODES[mode].sourceLabel, key: "E" },
+    { id: "isource", label: MODES[mode].curLabel, key: "I" },
     { id: "delete", label: "削除", key: "D" },
   ];
 
@@ -917,6 +1207,7 @@ export default function App() {
     return `${(mag / sc).toPrecision(3)} sin(${w.toPrecision(4)}t ${deg < 0 ? "−" : "+"} ${Math.abs(deg).toFixed(1)}°) ${p}${unit}`;
   };
   const toolLabel = (id) => tools.find((t) => t.id === id)?.label;
+  const srcLabel = (e) => (isCurSrc(e) ? MODES[mode].curLabel : MODES[mode].sourceLabel);
   const mc = MODES[mode].color;
 
   // 合成抵抗・合成インピーダンス・合成アドミタンス（電源が1つのとき）
@@ -927,9 +1218,10 @@ export default function App() {
   } else if (steady.sources.length + steady.shorted.length === 0) totalMsg = "電源を置くと表示されます";
   else if (steady.shorted.length > 0) totalMsg = "電源がショートしているため、合成値は表示できません";
   else if (steady.sources.length > 1) totalMsg = "電源が2つ以上あるため、合成値は表示できません";
+  else if (steady.openI) totalMsg = "電流源の電流の通り道がありません（回路が切れています）";
   else if (steady.error) totalMsg = "計算できません";
   else {
-    const r = steady.results[steady.sources[0].id];
+    const r = steady.results[steady.sources[0].id] || { v: C(0), i: C(0) };
     const open = cabs(r.i) < 1e-10 * Math.max(1, cabs(r.v));
     total = {
       open,
@@ -952,7 +1244,9 @@ export default function App() {
             </button>
           ))}
         </div>
+        <button className="help-btn" onClick={() => setShowHelp(true)}>？ 使い方<span className="kbd">H</span></button>
       </header>
+      {showHelp && <HelpModal onClose={closeHelp} />}
 
       <div className="bar">
         <div className="tools">
@@ -979,11 +1273,15 @@ export default function App() {
         {placing
           ? pending
             ? "2点目をクリックかEnter（縦か横にまっすぐ置かれます。同じ点でもう一度押すとキャンセル）"
-            : `点をクリックかEnterで「${toolLabel(tool)}」の始まりを決めてください${tool === "source" ? "（1点目が＋側）" : ""}　※矢印キーでも点を動かせます`
+            : `点をクリックかEnterで「${toolLabel(tool)}」の始まりを決めてください${tool === "source" ? "（1点目が＋側）" : tool === "isource" ? "（1点目の側へ電流が流れ出ます）" : ""}　※矢印キーでも点を動かせます`
           : tool === "select"
             ? "素子をクリックすると値の変更やグラフ表示ができます"
             : "消したい素子をクリックしてください"}
         {error && <span className="error">　⚠ {error}</span>}
+        {notice && <span className="error">　⚠ {notice}</span>}
+        {countCircuits(elements) > 1 && (
+          <span className="error">　⚠ 回路が2つ以上に分かれています。つなげるか、いらないほうを消してください</span>
+        )}
       </div>
 
       <main>
@@ -1048,23 +1346,29 @@ export default function App() {
               {elements.filter(isSource).length > 0 && (
                 <table className="src">
                   <thead>
-                    <tr><th>電源</th><th>実効値 E</th><th>初期位相 θ</th><th>瞬時値の式</th></tr>
+                    <tr><th>電源</th><th>種類</th><th>実効値</th><th>初期位相 θ</th><th>瞬時値の式</th></tr>
                   </thead>
                   <tbody>
                     {elements.filter(isSource).map((e) => (
                       <tr key={e.id}>
                         <td>{e.name}</td>
                         <td>
+                          <select value={e.kind || "V"} onChange={(ev) => update(e.id, { kind: ev.target.value })}>
+                            <option value="V">電圧源</option>
+                            <option value="I">電流源</option>
+                          </select>
+                        </td>
+                        <td>
                           <input type="number" min="0" step="any" value={e.value}
-                            onChange={(ev) => update(e.id, { value: Number(ev.target.value) })} /> V
+                            onChange={(ev) => update(e.id, { value: Number(ev.target.value) })} /> {isCurSrc(e) ? "A" : "V"}
                         </td>
                         <td>
                           <input type="number" step="any" value={e.phase || 0}
                             onChange={(ev) => update(e.id, { phase: Number(ev.target.value) })} /> °
                         </td>
                         <td className="formula">
-                          e = {(Math.SQRT2 * e.value).toPrecision(3)} sin({(2 * Math.PI * freq).toPrecision(4)}t
-                          {(e.phase || 0) < 0 ? " − " : " + "}{Math.abs(e.phase || 0)}°) V
+                          {isCurSrc(e) ? "j" : "e"} = {(Math.SQRT2 * e.value).toPrecision(3)} sin({(2 * Math.PI * freq).toPrecision(4)}t
+                          {(e.phase || 0) < 0 ? " − " : " + "}{Math.abs(e.phase || 0)}°) {isCurSrc(e) ? "A" : "V"}
                         </td>
                       </tr>
                     ))}
@@ -1117,7 +1421,7 @@ export default function App() {
             const d = r.i && cabs(r.i) > 1e-15 && cabs(r.v) > 1e-15 ? phaseDiff(r.i, r.v) : null;
             return (
               <section>
-                <div className="h">フェーザ図と波形：{target.name}（{isSource(target) ? "交流電源" : TYPES[target.type].label}）</div>
+                <div className="h">フェーザ図と波形：{target.name}（{isSource(target) ? srcLabel(target) : TYPES[target.type].label}）</div>
                 <div className="formula" style={{ color: COL_V }}>V̇ = <Cx z={r.v} unit="V" form="polar" />　v = {wave(r.v, "V")}</div>
                 <div className="formula" style={{ color: COL_I }}>İ = <Cx z={r.i} unit="A" form="polar" />　i = {wave(r.i, "A")}</div>
                 {d !== null && (
@@ -1143,13 +1447,24 @@ export default function App() {
             {selected && selected.type !== "wire" ? (
               <>
                 <div className="name">
-                  {selected.name}（{isSource(selected) ? MODES[mode].sourceLabel : TYPES[selected.type].label}）
+                  {selected.name}（{isSource(selected) ? srcLabel(selected) : TYPES[selected.type].label}）
                 </div>
+                {isSource(selected) && (
+                  <label>
+                    種類
+                    <select value={selected.kind || "V"} onChange={(ev) => update(selected.id, { kind: ev.target.value })}>
+                      <option value="V">電圧源（電圧を決める）</option>
+                      <option value="I">電流源（電流を決める）</option>
+                    </select>
+                  </label>
+                )}
                 <label>
-                  {isSource(selected) ? "電圧" : "値"}
+                  {isCurSrc(selected) ? "電流" : isSource(selected) ? "電圧" : "値"}
                   <input type="number" min="0" step="any" value={selected.value}
                     onChange={(ev) => update(selected.id, { value: Number(ev.target.value) })} />
-                  {isSource(selected) && mode === "ac" ? "V（実効値）" : TYPES[selected.type].unit}
+                  {isCurSrc(selected)
+                    ? (mode === "ac" ? "A（実効値）" : "A")
+                    : isSource(selected) && mode === "ac" ? "V（実効値）" : TYPES[selected.type].unit}
                 </label>
                 {isSource(selected) && mode === "ac" && (
                   <label>
@@ -1253,6 +1568,7 @@ button.mode { padding: 7px 16px; font-weight: 600; }
 button.mode.on { color: #14161c; }
 .formula { font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: nowrap; }
 table.src input { width: 60px; padding: 2px 4px; }
+table.src select { padding: 2px 4px; }
 table.src td, table.src th { text-align: left; }
 .bar { display: flex; flex-wrap: wrap; gap: 10px 20px; margin-top: 10px; }
 .tools { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -1288,4 +1604,29 @@ th:first-child, td:first-child { text-align: left; }
 table.kv th { text-align: left; font-weight: normal; color: #9aa4b2; }
 tr.sel td { color: #ffb02e; }
 sup { font-size: 0.75em; }
+.help-btn { margin-left: auto; }
+.overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: flex-start;
+  justify-content: center; padding: 30px 16px; overflow-y: auto; z-index: 10; }
+.modal { background: #1b1e26; border: 1px solid #39404f; border-radius: 12px; padding: 18px 22px; width: 860px; max-width: 100%; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.help-item { display: flex; gap: 20px; align-items: flex-start; padding: 16px 0; border-top: 1px solid #2a2f3b; }
+.help-item.wide { flex-direction: column; gap: 6px; }
+.help-pic { flex: 0 0 300px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.help-text { flex: 1; }
+.help-text h3 { margin: 0 0 6px; font-size: 16px; color: #ffb02e; }
+.help-text p, .help-text li { margin: 4px 0; color: #c9ced8; }
+.help-text ul { margin: 4px 0; padding-left: 20px; }
+.help-pics-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.mini { margin-top: 0; }
+.arrow-down { color: #9aa4b2; font-size: 13px; }
+.keys { flex-direction: row; flex-wrap: wrap; gap: 8px; align-items: flex-start; justify-content: flex-start; }
+.keyitem { display: flex; flex-direction: column; align-items: center; gap: 3px; width: 64px; font-size: 11px; color: #9aa4b2; }
+.keycap { display: inline-block; min-width: 34px; padding: 6px 0; text-align: center; border: 1px solid #5a6273;
+  border-bottom-width: 3px; border-radius: 6px; background: #252a35; color: #e6e9ef; font-weight: 600; font-size: 14px; }
+.keycap.wide { min-width: 60px; font-size: 12px; }
+.modes-pic { flex-direction: column; }
+.mode-card { border: 2px solid; border-radius: 8px; overflow: hidden; }
+.mode-name { color: #14161c; font-weight: 600; font-size: 12px; padding: 2px 10px; }
+.mini-table { width: auto; font-size: 13px; }
+.mini-table td { padding: 2px 8px; }
 `;
