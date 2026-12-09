@@ -42,6 +42,24 @@ const snap = (a, b) =>
 const isShort = (e) =>
   e.type === "wire" || ((e.type === "resistor" || e.type === "inductor") && !(e.value > 0));
 
+// 素子を導線の上に置いたとき、重なった部分の導線を取り除く（素子が導線に組み込まれる）
+// 例：導線 (2,2)-(8,2) の上に抵抗 (4,2)-(6,2) を置く → 導線 (2,2)-(4,2) と (6,2)-(8,2) が残る
+function cutWires(elements, a, b, newId) {
+  const c = a[1] === b[1] ? 0 : 1; // 0: 横向き（x が変わる）、1: 縦向き（y が変わる）
+  const fixed = a[1 - c]; // 変わらないほうの座標
+  const lo = Math.min(a[c], b[c]), hi = Math.max(a[c], b[c]);
+  const pt = (v) => (c === 0 ? [v, fixed] : [fixed, v]);
+  const out = [];
+  for (const w of elements) {
+    const sameLine = w.type === "wire" && w.a[1 - c] === fixed && w.b[1 - c] === fixed;
+    const p = Math.min(w.a[c], w.b[c]), q = Math.max(w.a[c], w.b[c]);
+    if (!sameLine || Math.max(p, lo) >= Math.min(q, hi)) { out.push(w); continue; } // 重なっていない
+    if (p < lo) out.push({ ...w, id: newId(), a: pt(p), b: pt(lo) }); // 手前に残る部分
+    if (hi < q) out.push({ ...w, id: newId(), a: pt(hi), b: pt(q) }); // 奥に残る部分
+  }
+  return out;
+}
+
 // ===== 数値の表示 =====
 const PREFIXES = [
   [1e9, "G"], [1e6, "M"], [1e3, "k"], [1, ""],
@@ -345,6 +363,7 @@ function wireFlows(elements, results) {
       for (let s = 0; s < g; s++) {
         edges.push({
           id: `${e.id}-${s}`,
+          eid: e.id,
           u: [e.a[0] + (dx / g) * s, e.a[1] + (dy / g) * s],
           v: [e.a[0] + (dx / g) * (s + 1), e.a[1] + (dy / g) * (s + 1)],
         });
@@ -388,7 +407,52 @@ function wireFlows(elements, results) {
     if (!x) continue;
     members.forEach((g, j) => { psi[g] = j > 0 ? x[j - 1] : 0; });
   }
-  return edges.map((ed) => ({ id: ed.id, u: ed.u, v: ed.v, i: psi[ed.ui] - psi[ed.vi] }));
+  return edges.map((ed) => ({ id: ed.id, eid: ed.eid, u: ed.u, v: ed.v, i: psi[ed.ui] - psi[ed.vi] }));
+}
+
+// ===== 向きの表示（直流の表と盤面の矢印） =====
+// 画面上で from → to の向きを矢印で表す
+const dirArrow = (from, to) =>
+  to[0] > from[0] ? "→" : to[0] < from[0] ? "←" : to[1] > from[1] ? "↓" : "↑";
+// 点 p が、もう片方の端 q から見てどちら側か
+const sideName = (p, q) => (p[0] < q[0] ? "左" : p[0] > q[0] ? "右" : p[1] < q[1] ? "上" : "下");
+// 素子の中を a→b の向きに流れる電流（電源は＋端子から出ていく電流なので向きが逆）
+const flowAB = (e, r) => (r && r.i !== null && isFinite(r.i) ? (isSource(e) ? -r.i : r.i) : null);
+// 「2.50 V（左が＋）」「25.0 mA →」のような表示を作る
+function describe(e, r) {
+  if (!r) return { v: "-", i: "-" };
+  let v = fmt(Math.abs(r.v), "V");
+  if (Math.abs(r.v) > 1e-6) v += `（${r.v > 0 ? sideName(e.a, e.b) : sideName(e.b, e.a)}が＋）`;
+  const f = flowAB(e, r);
+  let i = "-";
+  if (f !== null) {
+    i = fmt(Math.abs(f), "A");
+    if (Math.abs(f) > 1e-9) i += ` ${f > 0 ? dirArrow(e.a, e.b) : dirArrow(e.b, e.a)}`;
+  }
+  return { v, i };
+}
+
+// 盤面の素子の横に、実際に電流が流れている向きの矢印を出す
+function CurrentArrows({ elements, results, peak }) {
+  if (!(peak > 0)) return null;
+  const out = [];
+  for (const e of elements) {
+    if (isShort(e)) continue;
+    const f = flowAB(e, results[e.id]);
+    if (f === null || Math.abs(f) < peak * 0.01) continue;
+    const ax = e.a[0] * GRID, ay = e.a[1] * GRID, bx = e.b[0] * GRID, by = e.b[1] * GRID;
+    const len = Math.hypot(bx - ax, by - ay);
+    const nx = -(by - ay) / len, ny = (bx - ax) / len; // ラベルと反対側に出す
+    const mx = (ax + bx) / 2 - nx * 20, my = (ay + by) / 2 - ny * 20;
+    const ang = (Math.atan2(by - ay, bx - ax) * 180) / Math.PI + (f > 0 ? 0 : 180);
+    out.push(
+      <g key={e.id} transform={`translate(${mx},${my}) rotate(${ang})`} stroke="#ffd54f" fill="#ffd54f">
+        <line x1={-9} y1={0} x2={4} y2={0} strokeWidth={2} />
+        <polygon points="9,0 3,-4 3,4" stroke="none" />
+      </g>,
+    );
+  }
+  return <g pointerEvents="none">{out}</g>;
 }
 
 // 電流の流れを表す動く点
@@ -580,7 +644,7 @@ export default function App() {
   const [error, setError] = useState(null);
   const [time, setTime] = useState(0);
   const [history, setHistory] = useState([]);
-  const [flows, setFlows] = useState([]); // 電流の流れ（動く点）
+  const [flows, setFlows] = useState({ list: [], els: null }); // 電流の流れ（動く点）と、計算に使った回路
   const [peak, setPeak] = useState(0);
 
   const sim = useRef({ t: 0, vPrev: {}, iPrev: {} });
@@ -618,7 +682,7 @@ export default function App() {
         if (isShort(e)) continue;
         const r = out.results[e.id];
         if (!r || r.i === null || !isFinite(r.i)) continue;
-        fl.push({ id: `e${e.id}`, u: e.a, v: e.b, i: isSource(e) ? -r.i : r.i });
+        fl.push({ id: `e${e.id}`, eid: e.id, u: e.a, v: e.b, i: isSource(e) ? -r.i : r.i });
       }
       const imax = Math.max(0, ...fl.map((x) => Math.abs(x.i)));
       peakRef.current = Math.max(peakRef.current, imax);
@@ -628,7 +692,7 @@ export default function App() {
         x.ph = pk > 0 ? prev + (x.i / pk) * DOT_SPEED : prev;
         phase.current[x.id] = x.ph % (DOT_GAP * 1000);
       }
-      setFlows(fl);
+      setFlows({ list: fl, els });
       setPeak(pk);
       setTime(sim.current.t);
       if (sel && out.results[sel]) {
@@ -647,7 +711,7 @@ export default function App() {
     setTime(0);
     setHistory([]);
     setError(null);
-    setFlows([]);
+    setFlows({ list: [], els: null });
     setPeak(0);
     phase.current = {};
     peakRef.current = 0;
@@ -676,9 +740,10 @@ export default function App() {
       phase: 0,
       name: tool === "wire" ? "導線" : `${t.short}${counters.current[t.short]}`,
     };
-    setElements((els) => [...els, e]);
+    // 素子を導線の上に置いたら、重なった導線を取り除いて組み込む
+    const base = tool === "wire" ? elements : cutWires(elements, pending, p, () => nextId.current++);
+    setElements([...base, e]);
     setPending(null); // 1本置いたら終わり（次は改めて1点目から）
-  
   };
 
   const clickElement = (e) => {
@@ -752,6 +817,8 @@ export default function App() {
   ];
 
   const selected = elements.find((e) => e.id === selectedId);
+  // 最後に計算したときから回路が変わっていたら、古い計算結果（動く点・矢印・表）は出さない
+  const fresh = flows.els === elements;
   const placing = tool !== "select" && tool !== "delete";
   const parts = elements.filter((e) => e.type !== "wire");
   // フェーザから瞬時値の式「√2|X| sin(ωt + θ)」を作る
@@ -848,7 +915,8 @@ export default function App() {
                   hot={tool === "delete"}
                   onClick={placing ? null : () => clickElement(e)} />
               ))}
-              <FlowDots flows={flows} peak={peak} />
+              <FlowDots flows={fresh ? flows.list : []} peak={peak} />
+              <CurrentArrows elements={elements} results={fresh ? results : {}} peak={peak} />
               {placing && hover && (
                 <circle cx={(pending ? snap(pending, hover) : hover)[0] * GRID}
                   cy={(pending ? snap(pending, hover) : hover)[1] * GRID}
@@ -1009,18 +1077,20 @@ export default function App() {
                   </thead>
                   <tbody>
                     {parts.map((e) => {
-                      const r = results[e.id];
+                      const d = describe(e, fresh ? results[e.id] : null);
                       return (
                         <tr key={e.id} className={e.id === selectedId ? "sel" : ""}>
                           <td>{e.name}</td>
-                          <td>{r ? fmt(r.v, "V") : "-"}</td>
-                          <td>{r ? fmt(r.i, "A") : "-"}</td>
+                          <td>{d.v}</td>
+                          <td>{d.i}</td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
-                <div className="muted">再生中の「今この瞬間」の値です。</div>
+                <div className="muted">
+                  再生中の「今この瞬間」の値です。矢印は実際に電流が流れている向き、「◯が＋」は電位が高い側です。
+                </div>
               </>
             ) : (
               <>
