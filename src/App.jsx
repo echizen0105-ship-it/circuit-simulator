@@ -371,7 +371,7 @@ function step(elements, nodes, sim, mode, freq) {
     if (i >= 0) z[i] -= cur;
     if (j >= 0) z[j] += cur;
   };
-  for (let k = 0; k < n; k++) A[k][k] += 1e-9; // どこにもつながらない点対策
+  for (let k = 0; k < n; k++) A[k][k] += 1e-12; // どこにもつながらない点対策（ごく小さい値にして、計算上のもれ電流を出さない）
 
   const t = sim.t + DT;
   for (const e of elements) {
@@ -504,12 +504,12 @@ const flowAB = (e, r) => (r && r.i !== null && isFinite(r.i) ? (isSource(e) ? -r
 // 「2.50 V（左が＋）」「25.0 mA →」のような表示を作る
 function describe(e, r) {
   if (!r) return { v: "-", i: "-" };
-  let v = fmt(Math.abs(r.v), "V");
+const tiny = (x) => Math.abs(x) < 1e-9; let v = tiny(r.v) ? "0 V" : fmt(Math.abs(r.v), "V"); // 誤差くらいの小さな値は 0 と表示
   if (Math.abs(r.v) > 1e-6) v += `（${r.v > 0 ? sideName(e.a, e.b) : sideName(e.b, e.a)}が＋）`;
   const f = flowAB(e, r);
   let i = "-";
   if (f !== null) {
-    i = fmt(Math.abs(f), "A");
+   i = tiny(f) ? "0 A" : fmt(Math.abs(f), "A");
     if (Math.abs(f) > 1e-9) i += ` ${f > 0 ? dirArrow(e.a, e.b) : dirArrow(e.b, e.a)}`;
   }
   return { v, i };
@@ -891,6 +891,7 @@ function HelpModal({ onClose }) {
             <Key k="S" label="選択" />
             <Key k="D" label="削除" />
             <Key k="H" label="この説明" />
+            <Key k="K" label="計算過程" />
             <Key k="↑↓←→" label="点を動かす" wide />
             <Key k="Enter" label="置く" wide />
             <Key k="Esc" label="やめる" wide />
@@ -1002,6 +1003,7 @@ function HelpModal({ onClose }) {
             <h3>7. フェーザ図と波形（交流）</h3>
             <p>交流モードでは、電源（または「選択」でクリックした素子）の電圧 V̇ と電流 İ を、教科書と同じ形のフェーザ図と波形で表示します。下の例は、コンデンサの電流が電圧より 90° 進んでいる様子です。</p>
             <p>表示形式（極座標・フェーザ・指数関数）は「回路全体」の欄で選べます。</p>
+            <p>右上の <b>「📝 計算過程」</b>（K キー）を押すと、合成インピーダンス → 電源の電流 → 各素子の電圧・電流 と、手計算と同じ順番の式を別の画面で見られます（直流でも使えます）。</p>
           </div>
           <div className="help-pics-row">
             <PhasorDiagram items={[
@@ -1029,6 +1031,292 @@ function HelpModal({ onClose }) {
   );
 }
 
+// ===== 計算過程（直列・並列にまとめていく手計算の流れを、式で見せる） =====
+const INF = C(Infinity, 0);
+const isInf = (z) => !isFinite(z.re) || !isFinite(z.im);
+const isZero = (z) => !isInf(z) && cabs(z) < 1e-12;
+
+// 複素数を文字にする（polar: 100∠30.0° Ω、rect: (86.6 + j50.0) Ω、dc: 実数だけ）
+function cstr(z, unit, form) {
+  if (isInf(z)) return "∞";
+  const mag = cabs(z);
+  if (mag < 1e-12) return `0 ${unit}`;
+  if (form === "dc") return fmt(z.re, unit);
+  const [s, p] = prefixOf(Number(mag.toPrecision(3)));
+  if (form === "polar") {
+    const dg = (carg(z) * 180) / Math.PI;
+    return `${(mag / s).toPrecision(3)}∠${Math.abs(dg) < 0.05 ? "0.0" : (dg < 0 ? "−" : "") + Math.abs(dg).toFixed(1)}° ${p}${unit}`;
+  }
+  const clean = (x) => (Math.abs(x) < mag * 1e-4 ? 0 : x / s);
+  const re = clean(z.re), im = clean(z.im);
+  if (im === 0) return `${re.toPrecision(3)} ${p}${unit}`;
+  if (re === 0) return `${im < 0 ? "−" : ""}j${Math.abs(im).toPrecision(3)} ${p}${unit}`;
+  return `(${re.toPrecision(3)} ${im < 0 ? "−" : "+"} j${Math.abs(im).toPrecision(3)}) ${p}${unit}`;
+}
+
+// 「Ż_{R1}」のように _{ } で書いたところを小さい添え字にして表示する
+function Tx({ s }) {
+  return s.split(/_\{([^}]*)\}/).map((t, k) => (k % 2 ? <sub key={k}>{t}</sub> : t));
+}
+
+function explain(elements, w) {
+  const ac = w > 0;
+  const fm = ac ? "polar" : "dc";
+  const sZ = ac ? "Ż" : "R", sV = ac ? "V̇" : "V", sI = ac ? "İ" : "I";
+  const srcs = elements.filter(isSource);
+  if (srcs.length === 0) return { error: "電源を置くと、計算過程が表示されます。" };
+  if (srcs.length > 1) return { error: "計算過程は、電源が1つの回路だけ表示できます。" };
+  const src = srcs[0];
+  const { nodeOf } = buildNodes(elements);
+  const A = nodeOf(src.a), B = nodeOf(src.b);
+  if (A === B) return { error: "電源の両はしが導線だけでつながっています（短絡）。" };
+
+  // 各素子のインピーダンス（直流ではコイルは 0、コンデンサは ∞）
+  const zOfElem = (e) => {
+    const val = e.value * TYPES[e.type].scale;
+    if (e.type === "resistor") return C(val);
+    if (e.type === "inductor") return ac ? C(0, w * val) : C(0);
+    if (e.type === "capacitor") return ac ? (val > 0 ? C(0, -1 / (w * val)) : INF) : INF;
+    return null;
+  };
+  const passives = elements.filter((e) => !isShort(e) && !isSource(e));
+  const sec1 = [];
+  for (const e of passives) {
+    const z = zOfElem(e);
+    if (ac) {
+      if (e.type === "resistor") sec1.push(`Ż_{${e.name}} = R = ${cstr(z, "Ω", "rect")}`);
+      if (e.type === "inductor")
+        sec1.push(`Ż_{${e.name}} = jωL = j × ${w.toPrecision(4)} × ${e.value}×10⁻³ = ${cstr(z, "Ω", "rect")}`);
+      if (e.type === "capacitor")
+        sec1.push(`Ż_{${e.name}} = −j / (ωC) = −j / (${w.toPrecision(4)} × ${e.value}×10⁻⁶) = ${cstr(z, "Ω", "rect")}`);
+    } else {
+      if (e.type === "resistor") sec1.push(`${e.name} = ${fmt(z.re, "Ω")}`);
+      if (e.type === "inductor") sec1.push(`${e.name}：直流ではコイルはただの導線と同じ → 0 Ω`);
+      if (e.type === "capacitor") sec1.push(`${e.name}：直流ではコンデンサに電流は流れ続けない → 開放（∞）`);
+    }
+  }
+
+  // 直列・並列にまとめていく
+  let edges = passives.map((e) => ({ a: nodeOf(e.a), b: nodeOf(e.b), x: { k: "e", e } }));
+  const unused = [];
+  const join = (k, x, y) => ({ k, parts: [...(x.k === k ? x.parts : [x]), ...(y.k === k ? y.parts : [y])] });
+  for (let guard = 0; guard < 500; guard++) {
+    const loops = edges.filter((ed) => ed.a === ed.b);
+    if (loops.length) { unused.push(...loops); edges = edges.filter((ed) => ed.a !== ed.b); continue; }
+    const deg = {};
+    for (const ed of edges) { deg[ed.a] = (deg[ed.a] || 0) + 1; deg[ed.b] = (deg[ed.b] || 0) + 1; }
+    const port = (n) => n === A || n === B;
+    const dang = edges.filter((ed) => (!port(ed.a) && deg[ed.a] === 1) || (!port(ed.b) && deg[ed.b] === 1));
+    if (dang.length) { unused.push(...dang); edges = edges.filter((ed) => !dang.includes(ed)); continue; }
+    let done = false;
+    for (let i = 0; i < edges.length && !done; i++) {
+      for (let j = i + 1; j < edges.length && !done; j++) {
+        const p = edges[i], q = edges[j];
+        if ((p.a === q.a && p.b === q.b) || (p.a === q.b && p.b === q.a)) {
+          edges = edges.filter((ed) => ed !== q);
+          p.x = join("p", p.x, q.x);
+          done = true;
+        }
+      }
+    }
+    if (done) continue;
+    const mid = Object.keys(deg).map(Number).find((n) => !port(n) && deg[n] === 2);
+    if (mid !== undefined) {
+      const [p, q] = edges.filter((ed) => ed.a === mid || ed.b === mid);
+      const pOther = p.a === mid ? p.b : p.a, qOther = q.a === mid ? q.b : q.a;
+      edges = edges.filter((ed) => ed !== p && ed !== q);
+      edges.push({ a: pOther, b: qOther, x: join("s", p.x, q.x) });
+      continue;
+    }
+    break;
+  }
+  const leafNames = (x) => (x.k === "e" ? [x.e.name] : x.parts.flatMap(leafNames));
+  const unusedNames = unused.flatMap((ed) => leafNames(ed.x));
+  if (edges.length === 0) return { error: "電源の両はしの間に素子がつながっていません（回路が切れています）。", sec1 };
+  if (edges.length > 1 || ![A, B].includes(edges[0].a) || ![A, B].includes(edges[0].b))
+    return { error: "この回路は、直列と並列の組み合わせだけでは表せない形（ブリッジ回路など）なので、手計算の流れは表示できません。各素子の値は、節点解析という方法で正しく計算しています。", sec1 };
+  const root = edges[0].x;
+
+  // まとめた部分の名前（R1+L1、R2∥C1 など）とインピーダンス
+  const label = (x, outer) => {
+    if (x.k === "e") return x.e.name;
+    const s = x.parts.map((y) => label(y, x.k)).join(x.k === "s" ? "+" : "∥");
+    return outer && outer !== x.k ? `(${s})` : s;
+  };
+  const zMemo = new Map();
+  const zOf = (x) => {
+    if (zMemo.has(x)) return zMemo.get(x);
+    let z;
+    if (x.k === "e") z = zOfElem(x.e);
+    else if (x.k === "s") {
+      const zs = x.parts.map(zOf);
+      z = zs.some(isInf) ? INF : zs.reduce(cadd, C(0));
+    } else {
+      const zs = x.parts.map(zOf).filter((v) => !isInf(v));
+      if (zs.length === 0) z = INF;
+      else if (zs.some(isZero)) z = C(0);
+      else z = cdiv(C(1), zs.reduce((acc, v) => cadd(acc, cdiv(C(1), v)), C(0)));
+    }
+    zMemo.set(x, z);
+    return z;
+  };
+  const zName = (x) => (!ac && x.k === "e" ? x.e.name : `${sZ}_{${label(x)}}`); // 直流の抵抗は R1 のようにそのまま
+
+  // 小さいまとまりから順に、合成の式を書く
+  const sec2 = [];
+  const build = (x) => {
+    if (x.k === "e") return;
+    x.parts.forEach(build);
+    const z = zOf(x);
+    const names = x.parts.map(zName);
+    if (x.k === "s") {
+      sec2.push(`【直列】 ${zName(x)} = ${names.join(" + ")} = ${ac ? cstr(z, "Ω", "rect") + " = " + cstr(z, "Ω", "polar") : cstr(z, "Ω", "dc")}`);
+    } else if (!ac && x.parts.length === 2 && !x.parts.some((y) => isInf(zOf(y)) || isZero(zOf(y)))) {
+      sec2.push(`【並列】 ${zName(x)} = ${names[0]}×${names[1]} / (${names[0]} + ${names[1]})（和分の積） = ${cstr(z, "Ω", "dc")}`);
+    } else {
+      const y = isInf(z) ? C(0) : isZero(z) ? INF : cdiv(C(1), z);
+      sec2.push(`【並列】 1/${zName(x)} = ${names.map((n) => "1/" + n).join(" + ")} = ${ac ? cstr(y, "S", "rect") : cstr(y, "S", "dc")} → ${zName(x)} = ${ac ? cstr(z, "Ω", "polar") : cstr(z, "Ω", "dc")}`);
+    }
+  };
+  build(root);
+  const Z = zOf(root);
+  sec2.push(`合成${ac ? "インピーダンス" : "抵抗"}　${sZ} = ${ac ? cstr(Z, "Ω", "polar") : cstr(Z, "Ω", "dc")}`);
+
+  // 電源の電流（電流源なら電圧）
+  const ph = ac ? ((src.phase || 0) * Math.PI) / 180 : 0;
+  const sv = C(src.value * Math.cos(ph), src.value * Math.sin(ph));
+  const sec3 = [];
+  let V, I;
+  if (isCurSrc(src)) {
+    if (isInf(Z)) return { error: "電流源の電流の通り道がありません（回路が切れています）。", sec1 };
+    I = sv; V = cmul(Z, I);
+    sec3.push(`電流源 ${src.name}：${sI} = ${cstr(I, "A", fm)}`);
+    sec3.push(`${sV} = ${sZ} × ${sI} = ${ac ? `(${cstr(Z, "Ω", fm)}) × (${cstr(I, "A", fm)})` : `${cstr(Z, "Ω", fm)} × ${cstr(I, "A", fm)}`} = ${cstr(V, "V", fm)}`);
+  } else {
+    if (isZero(Z)) return { error: "電源が抵抗なしでつながっています（短絡）。", sec1 };
+    V = sv; I = isInf(Z) ? C(0) : cdiv(V, Z);
+    sec3.push(`電圧源 ${src.name}：${sV} = ${cstr(V, "V", fm)}`);
+    sec3.push(isInf(Z)
+      ? `${sZ} が ∞（開放）なので、電流は流れません：${sI} = 0 A`
+      : `${sI} = ${sV} / ${sZ} = ${ac ? `(${cstr(V, "V", fm)}) / (${cstr(Z, "Ω", fm)})` : `${cstr(V, "V", fm)} / ${cstr(Z, "Ω", fm)}`} = ${cstr(I, "A", fm)}`);
+  }
+
+  // 各部分へ分ける（直列は電流が同じ、並列は電圧が同じ）
+  const sec4 = [];
+  const table = [];
+  const mul = (a, b, ua, ub) => (ac ? `(${cstr(a, ua, fm)}) × (${cstr(b, ub, fm)})` : `${cstr(a, ua, fm)} × ${cstr(b, ub, fm)}`);
+  const divs = (a, b, ua, ub) => (ac ? `(${cstr(a, ua, fm)}) / (${cstr(b, ub, fm)})` : `${cstr(a, ua, fm)} / ${cstr(b, ub, fm)}`);
+  const dist = (x, Vx, Ix) => {
+    if (x.k === "e") { table.push({ name: x.e.name, v: Vx, i: Ix }); return; }
+    const parts = x.parts.map((y) => ({ y, z: zOf(y) }));
+    if (x.k === "s") {
+      sec4.push(`▶ ${label(x)}（直列）：どれにも同じ電流 ${sI} = ${cstr(Ix, "A", fm)} が流れる`);
+      let rest = Vx;
+      const res = parts.map(({ y, z }) => {
+        if (isInf(z)) return { y, z, v: null };
+        const v = cmul(z, Ix);
+        rest = csub(rest, v);
+        sec4.push(`　${sV}_{${label(y)}} = ${zName(y)} × ${sI} = ${mul(z, Ix, "Ω", "A")} = ${cstr(v, "V", fm)}`);
+        return { y, z, v };
+      });
+      const opens = res.filter((r) => r.v === null);
+      for (const r of opens) {
+        r.v = cdiv(rest, C(opens.length));
+        sec4.push(`　${sV}_{${label(r.y)}} = 残りの電圧 = ${cstr(r.v, "V", fm)}（開放なので電流は 0）`);
+      }
+      res.forEach((r) => dist(r.y, r.v, Ix));
+    } else {
+      sec4.push(`▶ ${label(x)}（並列）：どれにも同じ電圧 ${sV} = ${cstr(Vx, "V", fm)} がかかる`);
+      let rest = Ix;
+      const res = parts.map(({ y, z }) => {
+        if (isInf(z)) {
+          sec4.push(`　${sI}_{${label(y)}} = 0 A（開放なので流れない）`);
+          return { y, i: C(0) };
+        }
+        if (isZero(z)) return { y, i: null };
+        const i = cdiv(Vx, z);
+        rest = csub(rest, i);
+        sec4.push(`　${sI}_{${label(y)}} = ${sV} / ${zName(y)} = ${divs(Vx, z, "V", "Ω")} = ${cstr(i, "A", fm)}`);
+        return { y, i };
+      });
+      const shorts = res.filter((r) => r.i === null);
+      for (const r of shorts) {
+        r.i = cdiv(rest, C(shorts.length));
+        sec4.push(`　${sI}_{${label(r.y)}} = 残りの電流 = ${cstr(r.i, "A", fm)}（0 Ω なので電流が全部ここを通る）`);
+      }
+      res.forEach((r) => dist(r.y, Vx, r.i));
+    }
+  };
+  dist(root, V, I);
+  return { ac, sZ, sV, sI, sec1, sec2, sec3, sec4, table, unusedNames, src };
+}
+
+function CalcModal({ data, onClose, freq, w }) {
+  const d = data;
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal calc" onClick={(ev) => ev.stopPropagation()}>
+        <div className="modal-head">
+          <div className="title">計算過程{d.ac ? "（交流・フェーザで計算）" : d.ac === false ? "（直流）" : ""}</div>
+          <button onClick={onClose}>✕ 閉じる（Esc）</button>
+        </div>
+        {d.ac && (
+          <div className="calc-sec">
+            <h3>0. 条件</h3>
+            <div className="calc-line">f = {freq} Hz　→　ω = 2πf = 2π × {freq} = {w.toPrecision(4)} rad/s</div>
+          </div>
+        )}
+        {d.sec1 && d.sec1.length > 0 && (
+          <div className="calc-sec">
+            <h3>1. 各素子の{d.ac === false ? "抵抗" : "インピーダンス"}</h3>
+            {d.sec1.map((s, k) => <div key={k} className="calc-line"><Tx s={s} /></div>)}
+          </div>
+        )}
+        {d.error ? (
+          <div className="calc-sec"><div className="error">{d.error}</div></div>
+        ) : (
+          <>
+            {d.unusedNames.length > 0 && (
+              <div className="calc-sec">
+                <div className="muted">※ {d.unusedNames.join("、")} は、電流が流れない場所（行き止まり、または両はしが導線でつながっている）にあるので、計算に入りません。</div>
+              </div>
+            )}
+            <div className="calc-sec">
+              <h3>2. 直列・並列をまとめて{d.ac ? "合成インピーダンス" : "合成抵抗"}を求める</h3>
+              {d.sec2.map((s, k) => <div key={k} className={k === d.sec2.length - 1 ? "calc-line ans" : "calc-line"}><Tx s={s} /></div>)}
+              {d.ac && <div className="muted">足し算は a + jb の形、かけ算・わり算は A∠θ の形でやると楽です（かけ算は大きさをかけて角度をたす、わり算は大きさをわって角度をひく）。</div>}
+            </div>
+            <div className="calc-sec">
+              <h3>3. 電源の{isCurSrc(d.src) ? "電圧" : "電流"}を求める</h3>
+              {d.sec3.map((s, k) => <div key={k} className={k === d.sec3.length - 1 ? "calc-line ans" : "calc-line"}><Tx s={s} /></div>)}
+            </div>
+            <div className="calc-sec">
+              <h3>4. 各素子の電圧・電流に分ける</h3>
+              {d.sec4.map((s, k) => <div key={k} className={s.startsWith("▶") ? "calc-line sub" : "calc-line"}><Tx s={s} /></div>)}
+            </div>
+            <div className="calc-sec">
+              <h3>5. まとめ</h3>
+              <table className="calc-table">
+                <thead><tr><th>素子</th><th>電圧 {d.sV}</th><th>電流 {d.sI}</th></tr></thead>
+                <tbody>
+                  {d.table.map((r) => (
+                    <tr key={r.name}>
+                      <td>{r.name}</td>
+                      <td>{cstr(r.v, "V", d.ac ? "polar" : "dc")}</td>
+                      <td>{cstr(r.i, "A", d.ac ? "polar" : "dc")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="muted">向きは、電源の{isCurSrc(d.src) ? "電流が流れ出る側" : "＋側"}から回路を通って戻る向きを正としています。</div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ===== 回路の保存（ブラウザの localStorage に自動で保存する） =====
 const SAVE_KEY = "circuit-save-v1";
 function loadSaved() {
@@ -1038,6 +1326,19 @@ function loadSaved() {
   } catch {
     return null; // 保存データが読めないときは、まっさらな状態で始める
   }
+}
+
+// 右側の欄（見出しをクリックすると、たたんだり広げたりできる）
+function Panel({ id, title, folded, setFolded, className = "", children }) {
+  const closed = !!folded[id];
+  return (
+    <section className={className}>
+      <div className="h fold" onClick={() => setFolded((f) => ({ ...f, [id]: !closed }))}>
+        <span className="tri">{closed ? "▶" : "▼"}</span>{title}
+      </div>
+      {!closed && children}
+    </section>
+  );
 }
 
 // ===== アプリ本体 =====
@@ -1050,6 +1351,8 @@ export default function App() {
   // フェーザ図に出す量（電圧・電流・インピーダンス・アドミタンス・リアクタンス）
   const [show, setShow] = useState(saved?.show ?? { v: true, i: true, z: false, y: false, x: false });
   const [elements, setElements] = useState(saved?.elements ?? []);
+  const [folded, setFolded] = useState(saved?.folded ?? {}); // たたんでいる欄
+  const fold = { folded, setFolded }; // Panel に渡す
   const [tool, setTool] = useState("wire"); // 最初は導線
   const [pending, setPending] = useState(null); // 1点目にクリックした点
   const [hover, setHover] = useState(null);
@@ -1067,6 +1370,7 @@ export default function App() {
   const [showHelp, setShowHelp] = useState(() => {
     try { return !localStorage.getItem("circuit-help-seen"); } catch { return true; }
   });
+  const [showCalc, setShowCalc] = useState(false); // 計算過程の画面
   const closeHelp = () => {
     setShowHelp(false);
     try { localStorage.setItem("circuit-help-seen", "1"); } catch { /* 保存できなくても動作には影響なし */ }
@@ -1081,10 +1385,10 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(SAVE_KEY, JSON.stringify({
-        elements, mode, freq, freqText, form, show, counters: counters.current,
+        elements, mode, freq, freqText, form, show, folded, counters: counters.current,
       }));
     } catch { /* 保存できなくても動作には影響なし */ }
-  }, [elements, mode, freq, freqText, form, show]);
+  }, [elements, mode, freq, freqText, form, show, folded]);
   const live = useRef({ elements, selectedId, mode, freq });
   useEffect(() => {
     live.current = { elements, selectedId, mode, freq };
@@ -1229,11 +1533,16 @@ export default function App() {
       const tag = ev.target.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return; // 数値の入力中は無視
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (showCalc) { // 計算過程を開いている間は、Esc と K で閉じるだけ
+        if (ev.code === "Escape" || ev.code === "KeyK") setShowCalc(false);
+        return;
+      }
       if (showHelp) { // 説明を開いている間は、Esc と H で閉じるだけ
         if (ev.code === "Escape" || ev.code === "KeyH") closeHelp();
         return;
       }
       if (ev.code === "KeyH") { setShowHelp(true); return; }
+      if (ev.code === "KeyK") { setShowCalc(true); return; }
       if (ev.code === "Escape") { setPending(null); setTool("wire"); return; }
 
       const dirs = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
@@ -1336,9 +1645,11 @@ export default function App() {
             </button>
           ))}
         </div>
-        <button className="help-btn" onClick={() => setShowHelp(true)}>？ 使い方<span className="kbd">H</span></button>
+        <button className="help-btn" onClick={() => setShowCalc(true)}>📝 計算過程<span className="kbd">K</span></button>
+        <button onClick={() => setShowHelp(true)}>？ 使い方<span className="kbd">H</span></button>
       </header>
       {showHelp && <HelpModal onClose={closeHelp} />}
+      {showCalc && <CalcModal data={explain(elements, w)} onClose={() => setShowCalc(false)} freq={freq} w={w} />}
 
       <div className="bar">
         <div className="tools">
@@ -1423,22 +1734,21 @@ export default function App() {
         <aside>
           {/* 交流の条件 */}
           {mode === "ac" && (
-            <section className="total">
-              <div className="h">交流の条件</div>
-              <label>
-                周波数 f
-                <input type="number" min="0.1" step="any" value={freqText}
-                  onChange={(ev) => {
-                    setFreqText(ev.target.value);
-                    const v = Number(ev.target.value);
-                    if (v > 0) setFreq(v);
-                  }} />
-                Hz
-              </label>
-              <div className="big">
-                角周波数 ω = 2πf = 2π × {freq} = {(2 * Math.PI * freq).toPrecision(4)} rad/s
+            <Panel id="ac" title="交流の条件" className="total" {...fold}>
+              <div className="row">
+                <label>
+                  周波数 f
+                  <input type="number" min="0.1" step="any" value={freqText} className="short"
+                    onChange={(ev) => {
+                      setFreqText(ev.target.value);
+                      const v = Number(ev.target.value);
+                      if (v > 0) setFreq(v);
+                    }} />
+                  Hz
+                </label>
+                <span>ω = 2πf = <b>{(2 * Math.PI * freq).toPrecision(4)}</b> rad/s</span>
+                <span className="muted">T = 1/f = {fmt(1 / freq, "s")}</span>
               </div>
-              <div className="muted">周期 T = 1/f = {fmt(1 / freq, "s")}</div>
               {elements.filter(isSource).length > 0 && (
                 <table className="src">
                   <thead>
@@ -1471,14 +1781,13 @@ export default function App() {
                   </tbody>
                 </table>
               )}
-            </section>
+            </Panel>
           )}
 
           {/* 回路全体 */}
-          <section className="total">
-            <div className="h">回路全体（電源から見た値）</div>
+          <Panel id="total" title="回路全体（電源から見た値）" className="total" {...fold}>
             {mode === "ac" && (
-              <label>
+              <label className="small">
                 表示形式
                 <select value={form} onChange={(e) => setForm(e.target.value)}>
                   {FORMS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
@@ -1488,7 +1797,7 @@ export default function App() {
             {total ? (
               mode === "dc" ? (
                 <div className="big">
-                  合成抵抗 R = {total.short ? "0 Ω（短絡）" : total.open ? "∞（開放：電流が流れ続けない）" : fmt(total.Z.re, "Ω")}
+                  合成抵抗 R = {total.short ? "0 Ω（短絡）" : total.open ? "∞（開放：電流が流れ続けない）" : fmt(total.Z.re, "Ω")} {total.open && parts.some((e) => e.type === "capacitor") && <div className="muted">直流ではコンデンサは電流を通しません。再生した直後は充電の電流が流れますが、充電が終わると電流は 0 になります。交流（AC）に切り替えると、インピーダンスとして計算できます。</div>}
                 </div>
               ) : (
                 <>
@@ -1502,16 +1811,15 @@ export default function App() {
             {total && total.short && (
               <div className="error">⚠ 電源の＋と−が抵抗なしでつながっています。実際の回路では電流が非常に大きくなり危険です。</div>
             )}
-          </section>
+            {total && !total.short && (
+              <button className="mini-btn calc-btn" onClick={() => setShowCalc(true)}>📝 計算過程を見る（K）</button>
+            )}
+          </Panel>
 
-          {/* 各素子のリアクタンス（交流のみ） */}
-          {mode === "ac" && (
-            <section>
-              <div className="h">各素子のリアクタンス</div>
-              {reactive.length === 0 ? (
-                <div className="muted">コンデンサかコイルを置くと表示されます</div>
-              ) : (
-                reactive.map((e) => (
+          {/* 各素子のリアクタンス（交流で、コンデンサかコイルがあるときだけ） */}
+          {mode === "ac" && reactive.length > 0 && (
+            <Panel id="react" title="各素子のリアクタンス" {...fold}>
+              {reactive.map((e) => (
                   <div key={e.id} className={e.id === selectedId ? "react sel" : "react"}>
                     <div>
                       {e.name}（{TYPES[e.type].label} {e.value} {TYPES[e.type].unit}）：
@@ -1524,24 +1832,15 @@ export default function App() {
                         : `X_L = ωL = ${w.toPrecision(4)} × ${e.value}×10⁻³ = ${fmt(reactance(e), "Ω")}`}
                     </div>
                   </div>
-                ))
-              )}
-              {reactive.length > 0 && (
-                <div className="muted">ω = 2πf = {w.toPrecision(4)} rad/s で計算しています。</div>
-              )}
-            </section>
+              ))}
+            </Panel>
           )}
 
           {/* フェーザ図と波形（交流のみ） */}
           {mode === "ac" && (() => {
             const target = (selected && selected.type !== "wire" ? selected : null) || elements.find(isSource);
             const r = target && steady.results[target.id];
-            if (!r) return (
-              <section>
-                <div className="h">フェーザ図と波形</div>
-                <div className="muted">交流電源を置くと表示されます</div>
-              </section>
-            );
+            if (!r) return null; // 電源がまだないときは出さない
             const d = r.i && cabs(r.i) > 1e-15 && cabs(r.v) > 1e-15 ? phaseDiff(r.i, r.v) : null;
             // インピーダンス：電源なら回路全体の合成インピーダンス、素子ならその素子の値
             const zT = isSource(target)
@@ -1572,8 +1871,8 @@ export default function App() {
               ["y", "アドミタンス Ẏ", COL_Y], ["x", "リアクタンス", COL_XL],
             ];
             return (
-              <section>
-                <div className="h">フェーザ図と波形：{target.name}（{isSource(target) ? srcLabel(target) : TYPES[target.type].label}）</div>
+              <Panel id="phasor" {...fold}
+                title={`フェーザ図と波形：${target.name}（${isSource(target) ? srcLabel(target) : TYPES[target.type].label}）`}>
                 <div className="formula" style={{ color: COL_V }}>V̇ = <Cx z={r.v} unit="V" form="polar" />　v = {wave(r.v, "V")}</div>
                 <div className="formula" style={{ color: COL_I }}>İ = <Cx z={r.i} unit="A" form="polar" />　i = {wave(r.i, "A")}</div>
                 {d !== null && (
@@ -1617,17 +1916,16 @@ export default function App() {
                   {selected ? "" : "素子を「選択」でクリックすると、その素子の図に切り替わります。"}
                   矢印と波の大きさは、量の種類ごとに見やすい大きさにそろえています（長さを比べられるのは同じ種類どうし。Ż とリアクタンスは同じ Ω なので比べられます）。
                 </div>
-              </section>
+              </Panel>
             );
           })()}
 
-          {/* 選択中の素子 */}
-          <section>
-            <div className="h">選択中の素子</div>
-            {selected && selected.type !== "wire" ? (
-              <>
+          {/* 選択中の素子（「選択」でクリックしたときだけ） */}
+          {selected && selected.type !== "wire" && (
+            <Panel id="sel" title={`選択中の素子：${selected.name}`} {...fold}>
                 <div className="name">
                   {selected.name}（{isSource(selected) ? srcLabel(selected) : TYPES[selected.type].label}）
+                  <button className="mini-btn" onClick={() => setSelectedId(null)}>✕ 選択をやめる</button>
                 </div>
                 {isSource(selected) && (
                   <label>
@@ -1679,15 +1977,11 @@ export default function App() {
                   </>
                 )}
                 <Graph data={history} />
-              </>
-            ) : (
-              <div className="muted">「選択」ツールで素子をクリックしてください</div>
-            )}
-          </section>
+            </Panel>
+          )}
 
           {/* 各素子の一覧 */}
-          <section>
-            <div className="h">各素子の値</div>
+          <Panel id="list" title="各素子の値" {...fold}>
             {mode === "dc" ? (
               <>
                 <table>
@@ -1736,7 +2030,10 @@ export default function App() {
                 </div>
               </>
             )}
-          </section>
+            {parts.length > 0 && !selected && (
+              <div className="muted">「選択」（S）で素子をクリックすると、値の変更やくわしい値の表示ができます。</div>
+            )}
+          </Panel>
         </aside>
       </main>
     </div>
@@ -1771,13 +2068,24 @@ main { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
 .badge { display: inline-block; color: #14161c; background: var(--mode); font-weight: 600;
   padding: 2px 12px; border-radius: 6px 6px 0 0; font-size: 13px; }
 main > div:first-child { flex: 1; min-width: 500px; } .board { width: 100%; height: auto; display: block; background: #1b1e26; border: 2px solid var(--mode); border-radius: 0 8px 8px 8px; user-select: none; }
-aside { width: 420px; display: flex; flex-direction: column; gap: 12px; }
-section { background: #1b1e26; border: 1px solid #2a2f3b; border-radius: 8px; padding: 12px; }
+aside { width: 420px; display: flex; flex-direction: column; gap: 8px; }
+section { background: #1b1e26; border: 1px solid #2a2f3b; border-radius: 8px; padding: 8px 12px; }
 section.total { border-color: var(--mode); }
-.h { font-weight: 600; margin-bottom: 8px; }
-.big { font-size: 16px; margin: 4px 0; font-variant-numeric: tabular-nums; }
+.h { font-weight: 600; margin-bottom: 6px; }
+.h.fold { cursor: pointer; user-select: none; margin-bottom: 4px; }
+.h.fold:hover { color: #ffb02e; }
+.tri { display: inline-block; width: 16px; font-size: 10px; color: #7d8594; }
+section > .h.fold:last-child { margin-bottom: 0; }
+.big { font-size: 15px; margin: 2px 0; font-variant-numeric: tabular-nums; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-bottom: 4px; }
+.row label { margin: 0; }
+.row .muted { margin: 0; }
+input.short { width: 64px; }
+label.small { font-size: 13px; margin-bottom: 4px; }
+label.small select { padding: 3px 8px; }
+.mini-btn { margin-left: 10px; padding: 1px 8px; font-size: 12px; }
 .name { margin-bottom: 6px; }
-label { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+label { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
 input { width: 90px; background: #252a35; color: #e6e9ef; border: 1px solid #39404f; border-radius: 6px; padding: 4px 6px; font: inherit; }
 .graph { background: #14161c; border-radius: 6px; display: block; margin-top: 8px; }
 .chart { background: #14161c; border-radius: 6px; display: block; margin-top: 8px; }
@@ -1815,9 +2123,19 @@ sup { font-size: 0.75em; }
 .mode-name { color: #14161c; font-weight: 600; font-size: 12px; padding: 2px 10px; }
 .mini-table { width: auto; font-size: 13px; }
 .mini-table td { padding: 2px 8px; }
-.react { padding: 6px 0; border-bottom: 1px solid #2a2f3b; }
+.react { padding: 3px 0; border-bottom: 1px solid #2a2f3b; }
 .react.sel { color: #ffb02e; }
 .react .formula { white-space: normal; }
+.modal.calc { width: 960px; }
+.calc-sec { padding: 10px 0; border-top: 1px solid #2a2f3b; }
+.calc-sec h3 { margin: 0 0 6px; font-size: 16px; color: #ffb02e; }
+.calc-line { font-family: ui-monospace, Consolas, monospace; font-size: 15px; line-height: 1.9; color: #e6e9ef; }
+.calc-line.sub { color: #c792ea; margin-top: 6px; }
+.calc-line.ans { color: #81c784; font-weight: 600; }
+.calc-line sub { font-size: 0.7em; }
+.calc-table { width: auto; font-size: 15px; }
+.calc-table td, .calc-table th { padding: 4px 18px 4px 0; text-align: left; }
+.calc-btn { margin: 6px 0 0; }
 .checks { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 8px; font-size: 13px; }
 .checks label { margin: 0; gap: 4px; cursor: pointer; }
 .checks input { width: auto; margin: 0; }
