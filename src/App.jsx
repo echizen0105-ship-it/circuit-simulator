@@ -98,12 +98,12 @@ function fmt(x, unit) {
 }
 
 // 複素数を選んだ形式で表示する
-function Cx({ z, unit, form }) {
+function Cx({ z, unit, form, plain }) {
   if (!z) return "-";
   const mag = cabs(z);
   if (!isFinite(mag)) return "∞（開放）";
   if (mag < 1e-12) return `0 ${unit}`;
-  const [s, p] = prefixOf(Number(mag.toPrecision(3)));
+const [s, p] = plain ? [1, ""] : prefixOf(Number(mag.toPrecision(3)));
   const u = `${p}${unit}`;
   const m = (mag / s).toPrecision(3);
   const th = carg(z);
@@ -672,8 +672,8 @@ function phaseDiff(a, b) {
 
 // フェーザ図：原点から V̇ と İ の矢印、実軸からの角度を弧で表示
 function PhasorDiagram({ v, i }) {
-  const W = 380, H = 270, cx = W / 2, cy = H / 2, L = 105;
-  const arrow = (z, color, label, arcR) => {
+  const W = 380, H = 270, cx = W / 2, cy = H / 2;
+  const arrow = (z, color, label, arcR, L, side) => {
     if (!z || cabs(z) < 1e-15) return null;
     const th = carg(z);
     const x = cx + L * Math.cos(th), y = cy - L * Math.sin(th);
@@ -694,7 +694,7 @@ function PhasorDiagram({ v, i }) {
         )}
         <line x1={cx} y1={cy} x2={x} y2={y} stroke={color} strokeWidth={3} />
         <polygon points={`${x},${y} ${x - hx + px},${y - hy + py} ${x - hx - px},${y - hy - py}`} fill={color} />
-        <text x={cx + (L + 16) * Math.cos(th)} y={cy - (L + 16) * Math.sin(th) + 5}
+        <text x={cx + (L + 14) * Math.cos(th) - side * 13 * Math.sin(th)} y={cy - (L + 14) * Math.sin(th) - side * 13 * Math.cos(th) + 5}
           fill={color} fontSize={15} fontWeight="bold" fontStyle="italic" textAnchor="middle">{label}</text>
       </g>
     );
@@ -711,8 +711,8 @@ function PhasorDiagram({ v, i }) {
       <text x={W - 16} y={cy + 18} fill="#9aa4b2" fontSize={12} textAnchor="end">実軸</text>
       <text x={cx + 8} y={20} fill="#9aa4b2" fontSize={12}>虚軸</text>
       <text x={cx - 8} y={cy + 16} fill="#9aa4b2" fontSize={12} textAnchor="end">O</text>
-      {arrow(v, COL_V, "V", 34)}
-      {arrow(i, COL_I, "I", 52)}
+      {arrow(v, COL_V, "V", 34, 105, 1)}
+   {arrow(i, COL_I, "I", 52, 70, -1)}
     </svg>
   );
 }
@@ -1397,7 +1397,7 @@ export default function App() {
               ) : (
                 <>
                   <div className="big">合成インピーダンス Ż = {total.short ? "0 Ω（短絡）" : <Cx z={total.Z} unit="Ω" form={form} />}</div>
-                  <div className="big">合成アドミタンス Ẏ = {total.short ? "∞（短絡）" : <Cx z={total.Y} unit="S" form={form} />}</div>
+                  <div className="big">合成アドミタンス Ẏ = {total.short ? "∞（短絡）" : <Cx z={total.Y}unit="S" form={form} plain  />}</div>
                 </>
               )
             ) : (
@@ -1485,7 +1485,7 @@ export default function App() {
                         {steady.results[selected.id].z && (
                           <>
                             <tr><th>インピーダンス Ż</th><td><Cx z={steady.results[selected.id].z} unit="Ω" form={form} /></td></tr>
-                            <tr><th>アドミタンス Ẏ</th><td><Cx z={cdiv(C(1), steady.results[selected.id].z)} unit="S" form={form} /></td></tr>
+                            <tr><th>アドミタンス Ẏ</th><td><Cx z={cdiv(C(1), steady.results[selected.id].z)}unit="S" form={form} plain/></td></tr>
                           </>
                         )}
                       </tbody>
@@ -1567,7 +1567,7 @@ header { display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; }
 button.mode { padding: 7px 16px; font-weight: 600; }
 button.mode.on { color: #14161c; }
 .formula { font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: nowrap; }
-table.src input { width: 60px; padding: 2px 4px; }
+table.src input { width: 48px; padding: 2px 4px; } table.src .formula { white-space: normal; }
 table.src select { padding: 2px 4px; }
 table.src td, table.src th { text-align: left; }
 .bar { display: flex; flex-wrap: wrap; gap: 10px 20px; margin-top: 10px; }
