@@ -103,7 +103,7 @@ function Cx({ z, unit, form, plain }) {
   const mag = cabs(z);
   if (!isFinite(mag)) return "∞（開放）";
   if (mag < 1e-12) return `0 ${unit}`;
-const [s, p] = plain ? [1, ""] : prefixOf(Number(mag.toPrecision(3)));
+  const [s, p] = plain ? [1, ""] : prefixOf(Number(mag.toPrecision(3)));
   const u = `${p}${unit}`;
   const m = (mag / s).toPrecision(3);
   const th = carg(z);
@@ -712,7 +712,7 @@ function PhasorDiagram({ v, i }) {
       <text x={cx + 8} y={20} fill="#9aa4b2" fontSize={12}>虚軸</text>
       <text x={cx - 8} y={cy + 16} fill="#9aa4b2" fontSize={12} textAnchor="end">O</text>
       {arrow(v, COL_V, "V", 34, 105, 1)}
-   {arrow(i, COL_I, "I", 52, 70, -1)}
+      {arrow(i, COL_I, "I", 52, 70, -1)}
     </svg>
   );
 }
@@ -1197,6 +1197,12 @@ export default function App() {
   const fresh = flows.els === elements;
   const placing = tool !== "select" && tool !== "delete";
   const parts = elements.filter((e) => e.type !== "wire");
+  // リアクタンス（交流）：コンデンサは X_C = 1/(ωC)、コイルは X_L = ωL
+  const reactive = parts.filter((e) => e.type === "capacitor" || e.type === "inductor");
+  const reactance = (e) => {
+    const v = e.value * TYPES[e.type].scale;
+    return e.type === "capacitor" ? 1 / (w * v) : w * v;
+  };
   // フェーザから瞬時値の式「√2|X| sin(ωt + θ)」を作る
   const wave = (z, unit) => {
     if (!z) return "-";
@@ -1397,7 +1403,7 @@ export default function App() {
               ) : (
                 <>
                   <div className="big">合成インピーダンス Ż = {total.short ? "0 Ω（短絡）" : <Cx z={total.Z} unit="Ω" form={form} />}</div>
-                  <div className="big">合成アドミタンス Ẏ = {total.short ? "∞（短絡）" : <Cx z={total.Y}unit="S" form={form} plain  />}</div>
+                  <div className="big">合成アドミタンス Ẏ = {total.short ? "∞（短絡）" : <Cx z={total.Y} unit="S" form={form} plain />}</div>
                 </>
               )
             ) : (
@@ -1407,6 +1413,34 @@ export default function App() {
               <div className="error">⚠ 電源の＋と−が抵抗なしでつながっています。実際の回路では電流が非常に大きくなり危険です。</div>
             )}
           </section>
+
+          {/* 各素子のリアクタンス（交流のみ） */}
+          {mode === "ac" && (
+            <section>
+              <div className="h">各素子のリアクタンス</div>
+              {reactive.length === 0 ? (
+                <div className="muted">コンデンサかコイルを置くと表示されます</div>
+              ) : (
+                reactive.map((e) => (
+                  <div key={e.id} className={e.id === selectedId ? "react sel" : "react"}>
+                    <div>
+                      {e.name}（{TYPES[e.type].label} {e.value} {TYPES[e.type].unit}）：
+                      {e.type === "capacitor" ? "容量性リアクタンス" : "誘導性リアクタンス"}{" "}
+                      <b>X<sub>{e.type === "capacitor" ? "C" : "L"}</sub> = {fmt(reactance(e), "Ω")}</b>
+                    </div>
+                    <div className="formula muted">
+                      {e.type === "capacitor"
+                        ? `X_C = 1/(ωC) = 1 / (${w.toPrecision(4)} × ${e.value}×10⁻⁶) = ${fmt(reactance(e), "Ω")}`
+                        : `X_L = ωL = ${w.toPrecision(4)} × ${e.value}×10⁻³ = ${fmt(reactance(e), "Ω")}`}
+                    </div>
+                  </div>
+                ))
+              )}
+              {reactive.length > 0 && (
+                <div className="muted">ω = 2πf = {w.toPrecision(4)} rad/s で計算しています。</div>
+              )}
+            </section>
+          )}
 
           {/* フェーザ図と波形（交流のみ） */}
           {mode === "ac" && (() => {
@@ -1482,10 +1516,16 @@ export default function App() {
                         <tr><th>電流 İ</th><td><Cx z={steady.results[selected.id].i} unit="A" form={form} /></td></tr>
                         <tr><th>瞬時値 v</th><td className="formula">{wave(steady.results[selected.id].v, "V")}</td></tr>
                         <tr><th>瞬時値 i</th><td className="formula">{wave(steady.results[selected.id].i, "A")}</td></tr>
+                        {(selected.type === "capacitor" || selected.type === "inductor") && (
+                          <tr>
+                            <th>{selected.type === "capacitor" ? "容量性リアクタンス" : "誘導性リアクタンス"} X<sub>{selected.type === "capacitor" ? "C" : "L"}</sub></th>
+                            <td>{fmt(reactance(selected), "Ω")}</td>
+                          </tr>
+                        )}
                         {steady.results[selected.id].z && (
                           <>
                             <tr><th>インピーダンス Ż</th><td><Cx z={steady.results[selected.id].z} unit="Ω" form={form} /></td></tr>
-                            <tr><th>アドミタンス Ẏ</th><td><Cx z={cdiv(C(1), steady.results[selected.id].z)}unit="S" form={form} plain/></td></tr>
+                            <tr><th>アドミタンス Ẏ</th><td><Cx z={cdiv(C(1), steady.results[selected.id].z)} unit="S" form={form} plain /></td></tr>
                           </>
                         )}
                       </tbody>
@@ -1629,4 +1669,7 @@ sup { font-size: 0.75em; }
 .mode-name { color: #14161c; font-weight: 600; font-size: 12px; padding: 2px 10px; }
 .mini-table { width: auto; font-size: 13px; }
 .mini-table td { padding: 2px 8px; }
+.react { padding: 6px 0; border-bottom: 1px solid #2a2f3b; }
+.react.sel { color: #ffb02e; }
+.react .formula { white-space: normal; }
 `;
