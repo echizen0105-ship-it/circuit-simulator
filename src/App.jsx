@@ -62,6 +62,33 @@ function cutWires(elements, a, b, newId) {
   return out;
 }
 
+// 新しく置く線 a-b が、すでにある素子（導線以外）と同じ線の上で重なるか
+function overlapsPart(elements, a, b) {
+  const c = a[1] === b[1] ? 0 : 1;
+  const fixed = a[1 - c];
+  const lo = Math.min(a[c], b[c]), hi = Math.max(a[c], b[c]);
+  return elements.some((e) => {
+    if (e.type === "wire") return false;
+    if (e.a[1 - c] !== fixed || e.b[1 - c] !== fixed) return false; // 同じ線の上にない
+    const p = Math.min(e.a[c], e.b[c]), q = Math.max(e.a[c], e.b[c]);
+    return Math.max(p, lo) < Math.min(q, hi); // 少しでも重なっている
+  });
+}
+
+// 素子を長く引いたとき、記号のある真ん中だけを素子にして、両はしは導線にする
+// 例：(0,0)-(5,0) に抵抗 → 導線 (0,0)-(2,0)、抵抗 (2,0)-(3,0)、導線 (3,0)-(5,0)
+function splitLeads(a, b) {
+  const c = a[1] === b[1] ? 0 : 1;
+  const len = Math.abs(b[c] - a[c]);
+  if (len <= 2) return { core: [a, b], leads: [] };
+  const dir = Math.sign(b[c] - a[c]);
+  const coreLen = len % 2 === 1 ? 1 : 2; // 記号が真ん中に来るように 1マス か 2マス
+  const start = (len - coreLen) / 2;
+  const at = (d) => { const q = [a[0], a[1]]; q[c] += dir * d; return q; };
+  const p1 = at(start), p2 = at(start + coreLen);
+  return { core: [p1, p2], leads: [[a, p1], [p2, b]] };
+}
+
 // 盤面にある回路がいくつに分かれているかを数える（つながっている素子どうしを1つと数える）
 function countCircuits(elements) {
   const parent = {};
@@ -670,11 +697,27 @@ function phaseDiff(a, b) {
   return d;
 }
 
-// フェーザ図：原点から V̇ と İ の矢印、実軸からの角度を弧で表示
-function PhasorDiagram({ v, i }) {
+// フェーザ図に出せる量の色
+const COL_Z = "#81c784"; // インピーダンス
+const COL_Y = "#f48fb1"; // アドミタンス
+const COL_XL = "#ff8a65"; // 誘導性リアクタンス
+const COL_XC = "#4dd0e1"; // 容量性リアクタンス
+
+// フェーザ図：原点から矢印を描き、実軸からの角度を弧で表示
+// items = [{ z: 複素数, color, label, L: 矢印の長さ, side: ラベルを出す側(1/-1), arcR: 角度の弧の半径(なければ弧なし) }]
+function PhasorDiagram({ items }) {
   const W = 380, H = 270, cx = W / 2, cy = H / 2;
-  const arrow = (z, color, label, arcR, L, side) => {
-    if (!z || cabs(z) < 1e-15) return null;
+  // 文字どうしが重ならないように、重なりそうなら (dx, dy) の向きに少しずつずらす
+  const placed = [];
+  const spot = (x, y, dx, dy) => {
+    for (let n = 0; n < 8 && placed.some(([px, py]) => Math.abs(px - x) < 22 && Math.abs(py - y) < 15); n++) {
+      x += dx; y += dy;
+    }
+    placed.push([x, y]);
+    return [x, y];
+  };
+  const arrow = ({ z, color, label, arcR, L, side }, k) => {
+    if (!z || !isFinite(cabs(z)) || cabs(z) < 1e-15) return null;
     const th = carg(z);
     const x = cx + L * Math.cos(th), y = cy - L * Math.sin(th);
     const hx = 10 * Math.cos(th), hy = -10 * Math.sin(th);
@@ -682,19 +725,26 @@ function PhasorDiagram({ v, i }) {
     const d = deg(z);
     const ax = cx + arcR * Math.cos(th), ay = cy - arcR * Math.sin(th);
     const mid = th / 2;
+    const [lx, ly] = spot(cx + (L + 14) * Math.cos(th) - side * 13 * Math.sin(th),
+      cy - (L + 14) * Math.sin(th) - side * 13 * Math.cos(th) + 5,
+      -side * 15 * Math.sin(th), -side * 15 * Math.cos(th));
+    const showArc = arcR && Math.abs(d) > 0.5;
+    const [gx, gy] = showArc
+      ? spot(cx + (arcR + 26) * Math.cos(mid), cy - (arcR + 26) * Math.sin(mid) + 4, 14 * Math.cos(mid), -14 * Math.sin(mid))
+      : [0, 0];
     return (
-      <g>
-        {Math.abs(d) > 0.5 && (
+      <g key={k}>
+        {showArc && (
           <>
             <path d={`M ${cx + arcR} ${cy} A ${arcR} ${arcR} 0 0 ${th > 0 ? 0 : 1} ${ax} ${ay}`}
               fill="none" stroke={color} strokeWidth={1.2} strokeDasharray="3 3" />
-            <text x={cx + (arcR + 26) * Math.cos(mid)} y={cy - (arcR + 26) * Math.sin(mid) + 4}
+            <text x={gx} y={gy}
               fill={color} fontSize={12} textAnchor="middle">{d < 0 ? "−" : ""}{Math.abs(d).toFixed(1)}°</text>
           </>
         )}
         <line x1={cx} y1={cy} x2={x} y2={y} stroke={color} strokeWidth={3} />
         <polygon points={`${x},${y} ${x - hx + px},${y - hy + py} ${x - hx - px},${y - hy - py}`} fill={color} />
-        <text x={cx + (L + 14) * Math.cos(th) - side * 13 * Math.sin(th)} y={cy - (L + 14) * Math.sin(th) - side * 13 * Math.cos(th) + 5}
+        <text x={lx} y={ly}
           fill={color} fontSize={15} fontWeight="bold" fontStyle="italic" textAnchor="middle">{label}</text>
       </g>
     );
@@ -711,8 +761,7 @@ function PhasorDiagram({ v, i }) {
       <text x={W - 16} y={cy + 18} fill="#9aa4b2" fontSize={12} textAnchor="end">実軸</text>
       <text x={cx + 8} y={20} fill="#9aa4b2" fontSize={12}>虚軸</text>
       <text x={cx - 8} y={cy + 16} fill="#9aa4b2" fontSize={12} textAnchor="end">O</text>
-      {arrow(v, COL_V, "V", 34, 105, 1)}
-      {arrow(i, COL_I, "I", 52, 70, -1)}
+      {items.map(arrow)}
     </svg>
   );
 }
@@ -871,6 +920,8 @@ function HelpModal({ onClose }) {
             <h3>3. 導線の上に素子を置く</h3>
             <p>すでに引いてある導線の上に素子を置くと、重なった部分の導線が自動で取り除かれ、素子がそのまま組み込まれます。</p>
             <p>導線の途中に別の導線をつないでも、きちんとつながったものとして計算されます。</p>
+            <p>素子を長く引くと、記号のある真ん中だけが素子になり、<b>両はしは普通の導線</b> になります。その導線の上にも、あとから素子を置けます。</p>
+            <p>素子どうしを <b>重ねて置くことはできません</b>。</p>
           </div>
         </div>
 
@@ -953,7 +1004,10 @@ function HelpModal({ onClose }) {
             <p>表示形式（極座標・フェーザ・指数関数）は「回路全体」の欄で選べます。</p>
           </div>
           <div className="help-pics-row">
-            <PhasorDiagram v={v} i={i} />
+            <PhasorDiagram items={[
+              { z: v, color: COL_V, label: "V", arcR: 34, L: 105, side: 1 },
+              { z: i, color: COL_I, label: "I", arcR: 52, L: 70, side: -1 },
+            ]} />
             <WaveChart v={v} i={i} />
           </div>
         </div>
@@ -966,7 +1020,7 @@ function HelpModal({ onClose }) {
               <li><b>合成抵抗が ∞（開放）</b>：どこかが切れていて、電流が流れ続けません。直流ではコンデンサも電流を通さないので ∞ になります。</li>
               <li><b>電源が2つ以上</b>あるときは、合成抵抗は表示されません（各素子の電圧・電流は表示されます）。</li>
               <li>回路を変えたあと値が「-」になったら、「▶ 再生」を押すと新しい値が出ます。</li>
-              <li>ページを読み込み直すと、組んだ回路は消えます。</li>
+              <li>組んだ回路と設定は、<b>自動で保存</b>されます。閉じても、次に開いたときに続きから使えます（保存先はそのブラウザの中なので、別のブラウザで開くと出てきません）。全部消したいときは「全消去」を押します。</li>
             </ul>
           </div>
         </div>
@@ -975,19 +1029,33 @@ function HelpModal({ onClose }) {
   );
 }
 
+// ===== 回路の保存（ブラウザの localStorage に自動で保存する） =====
+const SAVE_KEY = "circuit-save-v1";
+function loadSaved() {
+  try {
+    const d = JSON.parse(localStorage.getItem(SAVE_KEY));
+    return d && Array.isArray(d.elements) ? d : null;
+  } catch {
+    return null; // 保存データが読めないときは、まっさらな状態で始める
+  }
+}
+
 // ===== アプリ本体 =====
 export default function App() {
-  const [mode, setMode] = useState("dc");
-  const [freq, setFreq] = useState(50);
-  const [freqText, setFreqText] = useState("50");
-  const [form, setForm] = useState("polar");
-  const [elements, setElements] = useState([]);
+  const [saved] = useState(loadSaved); // 前回保存した回路と設定（なければ null）
+  const [mode, setMode] = useState(saved?.mode === "ac" ? "ac" : "dc");
+  const [freq, setFreq] = useState(saved?.freq > 0 ? saved.freq : 50);
+  const [freqText, setFreqText] = useState(saved?.freqText ?? "50");
+  const [form, setForm] = useState(saved?.form ?? "polar");
+  // フェーザ図に出す量（電圧・電流・インピーダンス・アドミタンス・リアクタンス）
+  const [show, setShow] = useState(saved?.show ?? { v: true, i: true, z: false, y: false, x: false });
+  const [elements, setElements] = useState(saved?.elements ?? []);
   const [tool, setTool] = useState("wire"); // 最初は導線
   const [pending, setPending] = useState(null); // 1点目にクリックした点
   const [hover, setHover] = useState(null);
   const [selectedId, setSelectedId] = useState(null);
   const [running, setRunning] = useState(false);
-  const [speed, setSpeed] = useState(1);
+  const [speed, setSpeed] = useState(saved?.mode === "ac" ? 0 : 1); // 交流は「ゆっくり」から
   const [results, setResults] = useState({});
   const [error, setError] = useState(null);
   const [time, setTime] = useState(0);
@@ -1007,8 +1075,16 @@ export default function App() {
   const sim = useRef({ t: 0, vPrev: {}, iPrev: {} });
   const phase = useRef({}); // 動く点の位置
   const peakRef = useRef(0); // これまでで一番大きい電流（点の速さの基準）
-  const nextId = useRef(1);
-  const counters = useRef({});
+  const nextId = useRef(saved ? Math.max(0, ...saved.elements.map((e) => e.id)) + 1 : 1);
+  const counters = useRef(saved?.counters ?? {}); // R1, R2… の番号
+  // 回路や設定が変わるたびに自動で保存する（閉じても次に開いたとき続きから使える）
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify({
+        elements, mode, freq, freqText, form, show, counters: counters.current,
+      }));
+    } catch { /* 保存できなくても動作には影響なし */ }
+  }, [elements, mode, freq, freqText, form, show]);
   const live = useRef({ elements, selectedId, mode, freq });
   useEffect(() => {
     live.current = { elements, selectedId, mode, freq };
@@ -1086,24 +1162,33 @@ export default function App() {
     if (!pending) return setPending(p);
     p = snap(pending, p);
     if (pending[0] === p[0] && pending[1] === p[1]) return setPending(null);
+    // ほかの素子と重ねて置くことはできない（導線の上なら置ける）
+    if (overlapsPart(elements, pending, p)) {
+      setNotice("ほかの素子と重なるので置けません。導線の上か、何もないところに置いてください");
+      setPending(null);
+      return;
+    }
     const cur = tool === "isource"; // 電流源
     const type = cur ? "source" : tool;
     const t = TYPES[type];
     const short = cur ? "J" : t.short;
+    // 素子を長く引いたときは、両はしを普通の導線にする（あとからその導線の上にも素子を置ける）
+    const { core, leads } = tool === "wire" ? { core: [pending, p], leads: [] } : splitLeads(pending, p);
     const e = {
       id: 0, // 置けると決まってから番号を付ける
       type,
       kind: cur ? "I" : "V",
-      a: pending,
-      b: p,
+      a: core[0],
+      b: core[1],
       value: cur ? 1 : t.def,
       phase: 0,
       name: "",
     };
+    const wires = leads.map(([a, b]) => ({ id: 0, type: "wire", a, b, value: 0, name: "導線" }));
     // 素子を導線の上に置いたら、重なった導線を取り除いて組み込む
     const base = tool === "wire" ? elements : cutWires(elements, pending, p, () => nextId.current++);
     // 回路は1つだけ：今ある回路とつながらない置き方はしない
-    if (elements.length > 0 && countCircuits([...base, e]) > countCircuits(elements)) {
+    if (elements.length > 0 && countCircuits([...base, ...wires, e]) > countCircuits(elements)) {
       setNotice("回路は1つだけ作れます。今ある回路のどこかにつながるように置いてください");
       setPending(null);
       return;
@@ -1111,7 +1196,8 @@ export default function App() {
     counters.current[short] = (counters.current[short] || 0) + 1;
     e.id = nextId.current++;
     e.name = tool === "wire" ? "導線" : `${short}${counters.current[short]}`;
-    setElements([...base, e]);
+    for (const w of wires) w.id = nextId.current++;
+    setElements([...base, ...wires, e]);
     setNotice(null);
     setPending(null); // 1本置いたら終わり（次は改めて1点目から）
   };
@@ -1271,7 +1357,11 @@ export default function App() {
             {SPEEDS.map((s, i) => <option key={i} value={i}>{s.label}</option>)}
           </select>
           <span className="time">時間 {fmt(time, "s")}</span>
-          <button onClick={() => { setElements([]); setSelectedId(null); reset(); }}>全消去</button>
+          <button onClick={() => {
+            if (elements.length > 0 && !window.confirm("回路をすべて消しますか？（保存されている回路も消えます）")) return;
+            setElements([]); setSelectedId(null); reset();
+            counters.current = {}; // 番号も R1 からやり直す
+          }}>全消去</button>
         </div>
       </div>
 
@@ -1453,6 +1543,34 @@ export default function App() {
               </section>
             );
             const d = r.i && cabs(r.i) > 1e-15 && cabs(r.v) > 1e-15 ? phaseDiff(r.i, r.v) : null;
+            // インピーダンス：電源なら回路全体の合成インピーダンス、素子ならその素子の値
+            const zT = isSource(target)
+              ? (total && !total.short && !total.open ? total.Z : null)
+              : r.z;
+            const yT = zT && cabs(zT) > 1e-15 ? cdiv(C(1), zT) : null;
+            // リアクタンス：電源なら回路のすべてのコイル・コンデンサ、素子ならその素子だけ
+            const xs = (isSource(target) ? reactive : reactive.filter((e) => e.id === target.id))
+              .map((e) => ({ e, X: reactance(e) }))
+              .filter((x) => isFinite(x.X) && x.X > 0);
+            // Ż とリアクタンスは同じ Ω なので、同じ縮尺で描く（長さを比べられる）
+            const ohms = [...(show.z && zT ? [cabs(zT)] : []), ...(show.x ? xs.map((x) => x.X) : [])];
+            const ohmMax = Math.max(1e-15, ...ohms);
+            const ohmLen = (m) => Math.max(16, (92 * m) / ohmMax);
+            const items = [];
+            if (show.v) items.push({ z: r.v, color: COL_V, label: "V", arcR: 34, L: 105, side: 1 });
+            if (show.i) items.push({ z: r.i, color: COL_I, label: "I", arcR: 52, L: show.y ? 58 : 70, side: -1 });
+            if (show.z && zT) items.push({ z: zT, color: COL_Z, label: "Z", arcR: 70, L: ohmLen(cabs(zT)), side: 1 });
+            if (show.y && yT) items.push({ z: yT, color: COL_Y, label: "Y", arcR: 88, L: 80, side: -1 });
+            if (show.x) xs.forEach(({ e, X }, k) => items.push({
+              z: e.type === "inductor" ? C(0, X) : C(0, -X),
+              color: e.type === "inductor" ? COL_XL : COL_XC,
+              label: <>X<tspan fontSize={11} dy={4}>{e.name}</tspan></>,
+              L: ohmLen(X), side: k % 2 === 0 ? 1 : -1,
+            }));
+            const checks = [
+              ["v", "電圧 V̇", COL_V], ["i", "電流 İ", COL_I], ["z", "インピーダンス Ż", COL_Z],
+              ["y", "アドミタンス Ẏ", COL_Y], ["x", "リアクタンス", COL_XL],
+            ];
             return (
               <section>
                 <div className="h">フェーザ図と波形：{target.name}（{isSource(target) ? srcLabel(target) : TYPES[target.type].label}）</div>
@@ -1465,11 +1583,39 @@ export default function App() {
                       : `電流 i の位相は、電圧 v の位相より ${Math.abs(d).toFixed(1)}° だけ${d > 0 ? "進んでいる" : "遅れている"}`}
                   </div>
                 )}
-                <PhasorDiagram v={r.v} i={r.i} />
+                <div className="checks">
+                  {checks.map(([k, label, col]) => (
+                    <label key={k} style={{ color: col }}>
+                      <input type="checkbox" checked={show[k]}
+                        onChange={(ev) => setShow({ ...show, [k]: ev.target.checked })} />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+                {show.z && (
+                  <div className="formula" style={{ color: COL_Z }}>
+                    Ż = {zT ? <Cx z={zT} unit="Ω" form="polar" /> : "-（電源が1つで、回路がつながっているときに表示）"}
+                    {isSource(target) && zT ? "（回路全体）" : ""}
+                  </div>
+                )}
+                {show.y && (
+                  <div className="formula" style={{ color: COL_Y }}>
+                    Ẏ = {yT ? <Cx z={yT} unit="S" form="polar" plain /> : "-"}
+                    {isSource(target) && yT ? "（回路全体）" : ""}
+                  </div>
+                )}
+                {show.x && (xs.length === 0
+                  ? <div className="formula muted">リアクタンス：コイル・コンデンサがありません</div>
+                  : xs.map(({ e, X }) => (
+                    <div key={e.id} className="formula" style={{ color: e.type === "inductor" ? COL_XL : COL_XC }}>
+                      {e.name}：{e.type === "inductor" ? `jX_L = j${fmt(X, "Ω")}（+90°）` : `−jX_C = −j${fmt(X, "Ω")}（−90°）`}
+                    </div>
+                  )))}
+                <PhasorDiagram items={items} />
                 <WaveChart v={r.v} i={r.i} />
                 <div className="muted">
                   {selected ? "" : "素子を「選択」でクリックすると、その素子の図に切り替わります。"}
-                  矢印と波の大きさは、電圧と電流でそれぞれ見やすい大きさにそろえています（長さの比較は同じ種類どうしで）。
+                  矢印と波の大きさは、量の種類ごとに見やすい大きさにそろえています（長さを比べられるのは同じ種類どうし。Ż とリアクタンスは同じ Ω なので比べられます）。
                 </div>
               </section>
             );
@@ -1672,4 +1818,7 @@ sup { font-size: 0.75em; }
 .react { padding: 6px 0; border-bottom: 1px solid #2a2f3b; }
 .react.sel { color: #ffb02e; }
 .react .formula { white-space: normal; }
+.checks { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 8px; font-size: 13px; }
+.checks label { margin: 0; gap: 4px; cursor: pointer; }
+.checks input { width: auto; margin: 0; }
 `;
