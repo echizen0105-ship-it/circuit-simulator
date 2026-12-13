@@ -1657,7 +1657,7 @@ export default function App() {
     <div className="app" style={{ "--mode": mc }}>
       <style>{CSS}</style>
       <header>
-        <div className="title">電気回路シミュレーター</div>
+        <div className="title">Circuit Simulator</div>
         <div className="modes">
           {Object.entries(MODES).map(([id, m]) => (
             <button key={id} className={mode === id ? "mode on" : "mode"}
