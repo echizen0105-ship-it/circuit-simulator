@@ -504,12 +504,12 @@ const flowAB = (e, r) => (r && r.i !== null && isFinite(r.i) ? (isSource(e) ? -r
 // 「2.50 V（左が＋）」「25.0 mA →」のような表示を作る
 function describe(e, r) {
   if (!r) return { v: "-", i: "-" };
-const tiny = (x) => Math.abs(x) < 1e-9; let v = tiny(r.v) ? "0 V" : fmt(Math.abs(r.v), "V"); // 誤差くらいの小さな値は 0 と表示
+  const tiny = (x) => Math.abs(x) < 1e-9; let v = tiny(r.v) ? "0 V" : fmt(Math.abs(r.v), "V"); // 誤差くらいの小さな値は 0 と表示
   if (Math.abs(r.v) > 1e-6) v += `（${r.v > 0 ? sideName(e.a, e.b) : sideName(e.b, e.a)}が＋）`;
   const f = flowAB(e, r);
   let i = "-";
   if (f !== null) {
-   i = tiny(f) ? "0 A" : fmt(Math.abs(f), "A");
+    i = tiny(f) ? "0 A" : fmt(Math.abs(f), "A");
     if (Math.abs(f) > 1e-9) i += ` ${f > 0 ? dirArrow(e.a, e.b) : dirArrow(e.b, e.a)}`;
   }
   return { v, i };
@@ -1328,6 +1328,26 @@ function loadSaved() {
   }
 }
 
+// 盤面の見える範囲：回路のまわり（1マスの余白）だけを大きく表示する
+// 盤面の縦横の比率（15:9）は変えずに、足りない方向を広げる
+function fitView(elements, fit) {
+  const full = { x0: 0, y0: 0, x1: COLS - 1, y1: ROWS - 1 };
+  if (!fit || elements.length === 0) return full;
+  const xs = elements.flatMap((e) => [e.a[0], e.b[0]]), ys = elements.flatMap((e) => [e.a[1], e.b[1]]);
+  let x0 = Math.max(0, Math.min(...xs) - 1), x1 = Math.min(COLS - 1, Math.max(...xs) + 1);
+  let y0 = Math.max(0, Math.min(...ys) - 1), y1 = Math.min(ROWS - 1, Math.max(...ys) + 1);
+  const ratio = (COLS - 1) / (ROWS - 1);
+  const grow = (lo, hi, want, max) => { // lo〜hi を幅 want に広げる（0〜max の中におさめる）
+    let a = lo - (want - (hi - lo)) / 2, b = a + want;
+    if (a < 0) { b -= a; a = 0; }
+    if (b > max) { a -= b - max; b = max; }
+    return [Math.max(0, a), Math.min(max, b)];
+  };
+  if ((x1 - x0) / (y1 - y0) < ratio) [x0, x1] = grow(x0, x1, (y1 - y0) * ratio, COLS - 1);
+  else [y0, y1] = grow(y0, y1, (x1 - x0) / ratio, ROWS - 1);
+  return { x0, y0, x1, y1 };
+}
+
 // 右側の欄（見出しをクリックすると、たたんだり広げたりできる）
 function Panel({ id, title, folded, setFolded, className = "", children }) {
   const closed = !!folded[id];
@@ -1366,6 +1386,7 @@ export default function App() {
   const [flows, setFlows] = useState({ list: [], els: null }); // 電流の流れ（動く点）と、計算に使った回路
   const [peak, setPeak] = useState(0);
   const [notice, setNotice] = useState(null); // 置けなかったときのお知らせ
+  const [fit, setFit] = useState(saved?.fit ?? true); // 回路のまわりだけを大きく表示する
   // 使い方の説明：初めて開いたときだけ自動で表示する
   const [showHelp, setShowHelp] = useState(() => {
     try { return !localStorage.getItem("circuit-help-seen"); } catch { return true; }
@@ -1385,10 +1406,10 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(SAVE_KEY, JSON.stringify({
-        elements, mode, freq, freqText, form, show, folded, counters: counters.current,
+        elements, mode, freq, freqText, form, show, folded, fit, counters: counters.current,
       }));
     } catch { /* 保存できなくても動作には影響なし */ }
-  }, [elements, mode, freq, freqText, form, show, folded]);
+  }, [elements, mode, freq, freqText, form, show, folded, fit]);
   const live = useRef({ elements, selectedId, mode, freq });
   useEffect(() => {
     live.current = { elements, selectedId, mode, freq };
@@ -1588,6 +1609,7 @@ export default function App() {
   ];
 
   const selected = elements.find((e) => e.id === selectedId);
+  const view = fitView(elements, fit); // 盤面の見える範囲
   // 最後に計算したときから回路が変わっていたら、古い計算結果（動く点・矢印・表）は出さない
   const fresh = flows.els === elements;
   const placing = tool !== "select" && tool !== "delete";
@@ -1693,8 +1715,13 @@ export default function App() {
 
       <main>
         <div>
-          <div className="badge">{mode === "dc" ? "直流回路" : `交流回路　${freq} Hz`}</div>
-          <svg viewBox={`0 0 ${(COLS - 1) * GRID + 40} ${(ROWS - 1) * GRID + 40}`} className="board"
+          <div className="board-head">
+            <div className="badge">{mode === "dc" ? "直流回路" : `交流回路　${freq} Hz`}</div>
+            <button className="mini-btn" onClick={() => setFit(!fit)}>
+              {fit ? "🔍 盤面全体を表示" : "🔍 回路に合わせて拡大"}
+            </button>
+          </div>
+          <svg viewBox={`${view.x0 * GRID} ${view.y0 * GRID} ${(view.x1 - view.x0) * GRID + 40} ${(view.y1 - view.y0) * GRID + 40}`} className="board"
             onMouseLeave={() => setHover(null)}>
             <g transform="translate(20,20)">
               {Array.from({ length: COLS * ROWS }, (_, k) => (
@@ -2064,11 +2091,13 @@ button.play { background: #2e7d4f; border-color: #2e7d4f; }
 .time { color: #9aa4b2; min-width: 110px; }
 .hint { margin: 10px 0; color: #9aa4b2; min-height: 21px; }
 .error { color: #ff6b6b; }
-main { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+main { display: flex; gap: 16px; align-items: flex-start; flex-wrap: nowrap; } @media (max-width: 760px) { main { flex-wrap: wrap; } }
+.board-head { display: flex; align-items: flex-end; justify-content: space-between; }
+.board-head .mini-btn { margin: 0 0 4px; }
 .badge { display: inline-block; color: #14161c; background: var(--mode); font-weight: 600;
   padding: 2px 12px; border-radius: 6px 6px 0 0; font-size: 13px; }
-main > div:first-child { flex: 1; min-width: 500px; } .board { width: 100%; height: auto; display: block; background: #1b1e26; border: 2px solid var(--mode); border-radius: 0 8px 8px 8px; user-select: none; }
-aside { width: 420px; display: flex; flex-direction: column; gap: 8px; }
+main > div:first-child { flex: 1; min-width: 300px; position: sticky; top: 8px; } .board { width: 100%; height: auto; display: block; background: #1b1e26; border: 2px solid var(--mode); border-radius: 0 8px 8px 8px; user-select: none; }
+aside { width: 420px; display: flex; flex-direction: column; gap: 8px; order: -1; }
 section { background: #1b1e26; border: 1px solid #2a2f3b; border-radius: 8px; padding: 8px 12px; }
 section.total { border-color: var(--mode); }
 .h { font-weight: 600; margin-bottom: 6px; }
